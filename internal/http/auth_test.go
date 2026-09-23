@@ -17,13 +17,19 @@
 package http
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/containerd/errdefs"
 	rhttp "github.com/hashicorp/go-retryablehttp"
 )
 
@@ -334,5 +340,200 @@ func TestCustomHeadersDeniedWithoutAllowlist(t *testing.T) {
 	}
 	if got := rt.got.Get("x-request-id"); got != "" {
 		t.Fatalf("custom header must be dropped when no allowlist is configured: got %q", got)
+	}
+}
+
+// hostAuthHandler authorizes requests to the hosts that challenged it, like
+// containerd's docker authorizer.
+type hostAuthHandler struct {
+	hosts     sync.Map
+	authorize func(ctx context.Context, req *http.Request) error // optional
+}
+
+func (h *hostAuthHandler) HandleChallenge(_ context.Context, resp *http.Response) error {
+	if resp.Header.Get("Www-Authenticate") == "" {
+		return errdefs.ErrNotImplemented
+	}
+	h.hosts.Store(resp.Request.URL.Host, true)
+	return nil
+}
+
+func (h *hostAuthHandler) AuthorizeRequest(ctx context.Context, req *http.Request) (*http.Request, error) {
+	if h.authorize != nil {
+		if err := h.authorize(ctx, req); err != nil {
+			return nil, err
+		}
+	}
+	if _, ok := h.hosts.Load(req.URL.Host); ok {
+		req.SetBasicAuth("user", "pass")
+	}
+	return req, nil
+}
+
+// redirectChain fakes a registry that redirects to a proxy requiring basic
+// auth, which redirects to storage.
+type redirectChain struct {
+	registryAuth  bool // the registry requires basic auth too
+	storageStatus int  // defaults to 200
+
+	registryRequests  atomic.Int32
+	storageAuthorized atomic.Bool
+}
+
+func (c *redirectChain) RoundTrip(req *http.Request) (*http.Response, error) {
+	respond := func(status int, header http.Header) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: header, Body: http.NoBody, Request: req}, nil
+	}
+	challenge := http.Header{"Www-Authenticate": {"Basic"}}
+	_, _, authorized := req.BasicAuth()
+	switch req.URL.Host {
+	case "registry.test":
+		c.registryRequests.Add(1)
+		if c.registryAuth && !authorized {
+			return respond(http.StatusUnauthorized, challenge)
+		}
+		return respond(http.StatusTemporaryRedirect, http.Header{"Location": {"https://proxy.test/blob"}})
+	case "proxy.test":
+		if !authorized {
+			return respond(http.StatusUnauthorized, challenge)
+		}
+		return respond(http.StatusTemporaryRedirect, http.Header{"Location": {"https://storage.test/blob"}})
+	default:
+		c.storageAuthorized.Store(authorized)
+		return respond(cmp.Or(c.storageStatus, http.StatusOK), nil)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestRetryableClient(rt http.RoundTripper) *rhttp.Client {
+	rc := rhttp.NewClient()
+	rc.Logger = nil
+	rc.RetryMax = 0
+	rc.HTTPClient.Transport = rt
+	return rc
+}
+
+func getFromRegistry(ctx context.Context, rc *rhttp.Client, handler AuthHandler) (*http.Response, error) {
+	ac, err := NewAuthClient(handler, WithRetryableClient(rc))
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://registry.test/blob", nil)
+	if err != nil {
+		return nil, err
+	}
+	return ac.Do(req)
+}
+
+func TestCrossHostRedirectIsAuthorized(t *testing.T) {
+	testCases := []struct {
+		name         string
+		registryAuth bool
+	}{
+		{name: "only the redirected host requires auth", registryAuth: false},
+		{name: "the registry requires auth too", registryAuth: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &redirectChain{registryAuth: tc.registryAuth}
+			rc := newTestRetryableClient(chain)
+			resp, err := getFromRegistry(t.Context(), rc, &hostAuthHandler{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected status 200, got %d", resp.StatusCode)
+			}
+			if chain.storageAuthorized.Load() {
+				t.Fatal("credentials were sent to storage")
+			}
+			if rc.HTTPClient.CheckRedirect != nil {
+				t.Fatal("the retryable client was modified")
+			}
+		})
+	}
+}
+
+func TestHostIsChallengedOnce(t *testing.T) {
+	var requests int
+	rc := newTestRetryableClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     http.Header{"Www-Authenticate": {"Basic"}},
+			Body:       http.NoBody,
+			Request:    req,
+		}, nil
+	}))
+	resp, err := getFromRegistry(t.Context(), rc, &hostAuthHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized || requests != 2 {
+		t.Fatalf("expected status 401 after 2 requests, got %d after %d", resp.StatusCode, requests)
+	}
+}
+
+func TestUnanswerableRedirectChallengeReturnsResponse(t *testing.T) {
+	rc := newTestRetryableClient(&redirectChain{registryAuth: true, storageStatus: http.StatusUnauthorized})
+	resp, err := getFromRegistry(t.Context(), rc, &hostAuthHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized || resp.Request.URL.Host != "storage.test" {
+		t.Fatalf("expected status 401 from storage.test, got %d from %s", resp.StatusCode, resp.Request.URL.Host)
+	}
+}
+
+func TestRedirectAuthorizationFailureIsNotRetried(t *testing.T) {
+	chain := &redirectChain{}
+	rc := newTestRetryableClient(chain)
+	rc.RetryMax = 3
+	rc.RetryWaitMin, rc.RetryWaitMax = time.Millisecond, time.Millisecond
+	errRejected := errors.New("rejected")
+	_, err := getFromRegistry(t.Context(), rc, &hostAuthHandler{
+		authorize: func(_ context.Context, req *http.Request) error {
+			if req.URL.Host == "proxy.test" {
+				return errRejected
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrFailedToAuthorizeRequest) || !errors.Is(err, errRejected) {
+		t.Fatalf("expected ErrFailedToAuthorizeRequest wrapping the handler error, got %v", err)
+	}
+	if n := chain.registryRequests.Load(); n != 1 {
+		t.Fatalf("expected 1 request, got %d", n)
+	}
+}
+
+// Every hop, including those of re-sent requests, must be authorized with
+// the context of the caller, which carries the token scope.
+func TestRedirectIsAuthorizedWithCallerContext(t *testing.T) {
+	type scopeKey struct{}
+	var unscoped atomic.Int32
+	handler := &hostAuthHandler{
+		authorize: func(ctx context.Context, _ *http.Request) error {
+			if ctx.Value(scopeKey{}) == nil {
+				unscoped.Add(1)
+			}
+			return nil
+		},
+	}
+	ctx := context.WithValue(t.Context(), scopeKey{}, "repository:repo:pull")
+	resp, err := getFromRegistry(ctx, newTestRetryableClient(&redirectChain{registryAuth: true}), handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", resp.StatusCode)
+	}
+	if n := unscoped.Load(); n != 0 {
+		t.Fatalf("%d hops were authorized without the context of the caller", n)
 	}
 }

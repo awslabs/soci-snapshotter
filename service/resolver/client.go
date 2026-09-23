@@ -28,7 +28,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/config"
@@ -38,6 +37,7 @@ import (
 	"github.com/containerd/log"
 	rhttp "github.com/hashicorp/go-retryablehttp"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/singleflight"
 )
 
 var userAgent = fmt.Sprintf("soci-snapshotter/%s", version.Version)
@@ -178,14 +178,11 @@ const (
 type dockerAuthHandler struct {
 	authorizer docker.Authorizer
 
-	// challengeMu + inflight deduplicate concurrent 401 challenges. When
-	// many goroutines hit a 401 at the same time (e.g. concurrent
-	// pre-resolution redirects before the first token lands), only one
-	// actually fetches the token; the rest wait and reuse the result.
-	challengeMu sync.Mutex
-	inflight    bool
-	inflightErr error
-	inflightCh  chan struct{} // closed when the in-flight challenge completes
+	// challenges deduplicates concurrent 401 challenges per host. When many
+	// goroutines hit a 401 at the same time (e.g. concurrent pre-resolution
+	// redirects before the first token lands), only one actually fetches
+	// the token; the rest wait and reuse the result.
+	challenges singleflight.Group
 }
 
 // newDockerAuthHandler implements the AuthHandler interface, using
@@ -202,36 +199,18 @@ func newDockerAuthHandler(authorizer docker.Authorizer) socihttp.AuthHandler {
 // others wait for it. This prevents the thundering-herd of N concurrent 401s
 // each independently fetching the same token when many layers resolve at once.
 func (d *dockerAuthHandler) HandleChallenge(ctx context.Context, resp *http.Response) error {
-	d.challengeMu.Lock()
-	if d.inflight {
-		// Another goroutine is already fetching a token. Wait for it.
-		ch := d.inflightCh
-		d.challengeMu.Unlock()
-		select {
-		case <-ch:
-			return d.inflightErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	result := d.challenges.DoChan(resp.Request.URL.Host, func() (any, error) {
+		log.G(ctx).Infof("Received status code: %v. Authorizing...", resp.Status)
+		// Prepare authorization for the target host using docker.Authorizer.
+		// The authorizer should auto-refresh any expired tokens.
+		return nil, d.authorizer.AddResponses(ctx, []*http.Response{resp})
+	})
+	select {
+	case r := <-result:
+		return r.Err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	// We are the first — mark in-flight and proceed.
-	d.inflight = true
-	d.inflightCh = make(chan struct{})
-	d.challengeMu.Unlock()
-
-	log.G(ctx).Infof("Received status code: %v. Authorizing...", resp.Status)
-	// Prepare authorization for the target host using docker.Authorizer.
-	// The authorizer should auto-refresh any expired tokens.
-	err := d.authorizer.AddResponses(ctx, []*http.Response{resp})
-
-	// Signal waiters and reset for future challenges (token refresh).
-	d.challengeMu.Lock()
-	d.inflightErr = err
-	d.inflight = false
-	close(d.inflightCh)
-	d.challengeMu.Unlock()
-
-	return err
 }
 
 // AuthorizeRequest calls the underlying docker.Authorizer's Authorize method.
