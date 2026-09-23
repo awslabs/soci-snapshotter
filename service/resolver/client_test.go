@@ -18,13 +18,18 @@ package resolver
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/awslabs/soci-snapshotter/config"
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 )
 
@@ -225,5 +230,126 @@ func TestAuthentication(t *testing.T) {
 			}
 		}
 
+	}
+}
+
+// TestCrossHostRedirectIsAuthorized verifies that a registry which redirects
+// to a proxy on another host requiring basic auth, which in turn redirects to
+// storage, can be pulled from, and that storage receives no credentials.
+func TestCrossHostRedirectIsAuthorized(t *testing.T) {
+	testCases := []struct {
+		name         string
+		registryAuth bool
+	}{
+		{name: "only the redirected host requires auth", registryAuth: false},
+		{name: "the registry requires auth too", registryAuth: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			serve := func(handler http.HandlerFunc) string {
+				server := httptest.NewServer(handler)
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			authorized := func(w http.ResponseWriter, req *http.Request) bool {
+				if _, _, ok := req.BasicAuth(); ok {
+					return true
+				}
+				w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return false
+			}
+			var storageAuthorized atomic.Bool
+			storage := serve(func(w http.ResponseWriter, req *http.Request) {
+				if req.Header.Get("Authorization") != "" {
+					storageAuthorized.Store(true)
+				}
+			})
+			proxy := serve(func(w http.ResponseWriter, req *http.Request) {
+				if authorized(w, req) {
+					http.Redirect(w, req, storage, http.StatusTemporaryRedirect)
+				}
+			})
+			registry := serve(func(w http.ResponseWriter, req *http.Request) {
+				if !tc.registryAuth || authorized(w, req) {
+					http.Redirect(w, req, proxy, http.StatusTemporaryRedirect)
+				}
+			})
+			// The servers all listen on 127.0.0.1. Address the registry as
+			// localhost so that the redirect to the proxy leaves its domain.
+			registry = strings.Replace(registry, "127.0.0.1", "localhost", 1)
+
+			credentials := func(host string) (string, string, error) {
+				if strings.HasSuffix(registry, host) || strings.HasSuffix(proxy, host) {
+					return "user", "secret", nil
+				}
+				return "", "", nil
+			}
+			retryClient := newRetryableClientFromConfig(config.RetryableHTTPClientConfig{})
+			authClient, err := newAuthClient(retryClient, globalHeaders(), credentials, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The second request finds every host already authorized.
+			for range 2 {
+				resp, err := authClient.StandardClient().Get(registry + "/v2/repo/blobs/sha256:abc")
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Fatalf("expected status 200, got %d", resp.StatusCode)
+				}
+			}
+			if storageAuthorized.Load() {
+				t.Fatal("credentials were sent to storage")
+			}
+		})
+	}
+}
+
+// blockingAuthorizer blocks the challenge of blockHost until it's released.
+type blockingAuthorizer struct {
+	docker.Authorizer
+	blockHost        string
+	blocked, release chan struct{}
+	handled          chan string
+}
+
+func (a *blockingAuthorizer) AddResponses(_ context.Context, responses []*http.Response) error {
+	host := responses[len(responses)-1].Request.URL.Host
+	if host == a.blockHost {
+		close(a.blocked)
+		<-a.release
+	}
+	a.handled <- host
+	return nil
+}
+
+// TestChallengesAreDeduplicatedPerHost verifies that the challenge of a host
+// isn't mistaken for a duplicate of another host's challenge in flight.
+func TestChallengesAreDeduplicatedPerHost(t *testing.T) {
+	challenge := func(host string) *http.Response {
+		return &http.Response{Request: &http.Request{URL: &url.URL{Host: host}}}
+	}
+	authorizer := &blockingAuthorizer{
+		blockHost: "registry.test",
+		blocked:   make(chan struct{}),
+		release:   make(chan struct{}),
+		handled:   make(chan string, 2),
+	}
+	handler := newDockerAuthHandler(authorizer)
+
+	go handler.HandleChallenge(t.Context(), challenge("registry.test"))
+	<-authorizer.blocked
+	defer close(authorizer.release)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := handler.HandleChallenge(ctx, challenge("proxy.test")); err != nil {
+		t.Fatal(err)
+	}
+	if host := <-authorizer.handled; host != "proxy.test" {
+		t.Fatalf("expected the challenge of proxy.test to be handled, got %q", host)
 	}
 }

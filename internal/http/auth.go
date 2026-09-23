@@ -18,11 +18,13 @@ package http
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"sync"
 
+	"github.com/containerd/errdefs"
 	rhttp "github.com/hashicorp/go-retryablehttp"
 )
 
@@ -59,6 +61,16 @@ type AuthReqContextFunc func(reqCtx context.Context) context.Context
 var DefaultAuthReqContext = func(reqCtx context.Context) context.Context {
 	return context.Background()
 }
+
+// authCtxKey is the request context key for the context that a request is
+// authorized with.
+type authCtxKey struct{}
+
+// Limits per request, the same as containerd's remotes/docker resolver.
+const (
+	maxRedirects  = 10
+	maxChallenges = 5
+)
 
 // AuthClient provides a HTTP client that is capable of authenticating
 // with origin servers. It contains an AuthHandler type that is responsible
@@ -161,6 +173,8 @@ func (ac *AuthClient) Do(req *http.Request) (*http.Response, error) {
 	}
 	ctx := req.Context()
 	roundTrip := func(req *http.Request) (*http.Response, error) {
+		// For checkRedirect.
+		req = req.WithContext(context.WithValue(req.Context(), authCtxKey{}, ctx))
 		// Attach global headers to the request.
 		for k := range ac.header {
 			req.Header.Set(k, ac.header.Get(k))
@@ -205,16 +219,59 @@ func (ac *AuthClient) Do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 
-	if ac.policy(resp) {
+	// The request can be challenged by the host it was sent to and by any
+	// host it is redirected to. Each host is challenged once.
+	challenged := make(map[string]struct{})
+	for ac.policy(resp) && len(challenged) < maxChallenges {
+		host := req.URL.Host
+		if resp.Request != nil {
+			host = resp.Request.URL.Host
+		}
+		if _, ok := challenged[host]; ok {
+			break
+		}
+		challenged[host] = struct{}{}
 		err = ac.handler.HandleChallenge(ctx, resp)
 		if err != nil {
+			// A redirected host may respond with something that can't
+			// be answered (e.g. storage rejecting an expired pre-signed
+			// URL), which containerd's authorizer reports as not
+			// implemented. Return its response, like containerd.
+			if len(challenged) > 1 && errdefs.IsNotImplemented(err) {
+				return resp, nil
+			}
+			Drain(resp.Body)
 			return nil, fmt.Errorf("%w: %w", ErrFailedToHandleChallenge, err)
 		}
 		Drain(resp.Body)
-		return roundTrip(req.Clone(ac.getAuthCtx(ctx)))
+		resp, err = roundTrip(req.Clone(ac.getAuthCtx(ctx)))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return resp, nil
+}
+
+// checkRedirect authorizes every redirect hop, like containerd's
+// remotes/docker resolver. net/http drops the Authorization header on
+// redirects that leave the domain, so a host that a registry redirects to
+// would otherwise never receive credentials.
+func (ac *AuthClient) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	// The context of a re-sent request may lack the token scope.
+	ctx, ok := req.Context().Value(authCtxKey{}).(context.Context)
+	if !ok {
+		ctx = req.Context()
+	}
+	authReq, err := ac.handler.AuthorizeRequest(ctx, req)
+	if err != nil {
+		return fmt.Errorf("%w: redirect: %w", ErrFailedToAuthorizeRequest, err)
+	}
+	req.Header = authReq.Header
+	return nil
 }
 
 // StandardClient returns a standard http.Client with the AuthClient set as its
@@ -262,6 +319,7 @@ func (ac *AuthClient) initClient() {
 	if ac.client == nil {
 		ac.client = rhttp.NewClient()
 	}
+	ac.client = ac.withRedirectAuth(ac.client)
 	if ac.policy == nil {
 		ac.policy = DefaultAuthPolicy
 	}
@@ -269,6 +327,41 @@ func (ac *AuthClient) initClient() {
 		ac.getAuthCtx = DefaultAuthReqContext
 	}
 	ac.redirMap = make(map[string]string)
+}
+
+// withRedirectAuth returns a copy of client that authorizes redirects with
+// checkRedirect, unless it already has a CheckRedirect. The client is copied
+// because it may be shared with other AuthClients; the copy shares its
+// Transport.
+func (ac *AuthClient) withRedirectAuth(client *rhttp.Client) *rhttp.Client {
+	httpClient := &http.Client{}
+	if client.HTTPClient != nil {
+		*httpClient = *client.HTTPClient
+	}
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = ac.checkRedirect
+	}
+	// Don't retry a redirect that can't be authorized.
+	checkRetry := func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		if errors.Is(err, ErrFailedToAuthorizeRequest) {
+			return false, err
+		}
+		return client.CheckRetry(ctx, resp, err)
+	}
+	// rhttp.Client holds a sync.Once, so it can't be copied as a whole.
+	return &rhttp.Client{
+		HTTPClient:      httpClient,
+		Logger:          client.Logger,
+		RetryWaitMin:    client.RetryWaitMin,
+		RetryWaitMax:    client.RetryWaitMax,
+		RetryMax:        client.RetryMax,
+		RequestLogHook:  client.RequestLogHook,
+		ResponseLogHook: client.ResponseLogHook,
+		CheckRetry:      checkRetry,
+		Backoff:         client.Backoff,
+		ErrorHandler:    client.ErrorHandler,
+		PrepareRetry:    client.PrepareRetry,
+	}
 }
 
 func (ac *AuthClient) redirected(req *http.Request) *http.Request {
