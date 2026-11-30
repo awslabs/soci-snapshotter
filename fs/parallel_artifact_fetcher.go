@@ -314,6 +314,8 @@ func (f *parallelArtifactFetcher) asyncVerifyBlobDigest(ctx context.Context, pat
 }
 
 func writeToEntireFile(file *os.File, rc io.ReadCloser) error {
+	defer rc.Close()
+
 	_, err := io.Copy(file, rc)
 	if err != nil {
 		return fmt.Errorf("failed to write to temp file %s: %w", file.Name(), err)
