@@ -454,6 +454,8 @@ type filesystem struct {
 	resolverConfig              config.ResolverConfig
 	containerd                  *store.ContainerdClient
 	inProgressImageUnpacks      *unpackJobs
+	// premounts tracks the goroutines started by premountLayers.
+	premounts sync.WaitGroup
 }
 
 // isInsecureHost reports whether the given registry host is configured as an
@@ -501,15 +503,22 @@ func (fs *filesystem) MountParallel(ctx context.Context, mountpoint string, labe
 	if !ok {
 		return errors.New("layer has no image manifest attached")
 	}
+	return fs.mountParallel(ctx, desc, imageDigest, mountpoint, func() error {
+		return fs.preloadAllLayers(ctx, desc, imageDigest, refspec, s.Hosts)
+	})
+}
+
+// mountParallel starts premounting all layers with preload if the image has no jobs
+// associated with it, and then rebases the job of the layer described by desc onto mountpoint.
+func (fs *filesystem) mountParallel(ctx context.Context, desc ocispec.Descriptor, imageDigest, mountpoint string, preload func() error) error {
 	// If lazy-loading is disabled and the image has no jobs associated with it, start premounting all jobs
 	if !fs.inProgressImageUnpacks.ImageExists(imageDigest) {
-		err := fs.preloadAllLayers(ctx, desc, imageDigest, refspec, s.Hosts)
-		if err != nil {
+		if err := preload(); err != nil {
 			return fmt.Errorf("failed to preload layers for image manifest digest %s: %w", imageDigest, err)
 		}
 	}
 
-	err = fs.rebase(ctx, desc.Digest, imageDigest, mountpoint)
+	err := fs.rebase(ctx, desc.Digest, imageDigest, mountpoint)
 	if err != nil {
 		return fmt.Errorf("failed to rebase layer %s: %w", desc.Digest, err)
 	}
@@ -534,6 +543,12 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 	if err != nil {
 		return err
 	}
+	return fs.premountLayers(ctx, ns, desc, imageDigest, refspec, manifest, diffIDMap, sources)
+}
+
+// premountLayers adds a job for every layer of manifest from desc onwards and starts
+// a goroutine that fetches and unpacks each of them.
+func (fs *filesystem) premountLayers(ctx context.Context, ns string, desc ocispec.Descriptor, imageDigest string, refspec reference.Spec, manifest *ocispec.Manifest, diffIDMap map[string]digest.Digest, sources []*orasBlobStore) error {
 	// Authorize against the image registry up front; mirrors are tried per layer.
 	remoteStore := sources[len(sources)-1]
 
@@ -553,7 +568,7 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 
 					// We don't have to preauthorize if we only do one request at a time
 					if fs.inProgressImageUnpacks.imagePullCfg.MaxConcurrentDownloadsPerImage != 1 {
-						_, err = remoteStore.doInitialFetch(ctx, constructRef(refspec, desc))
+						_, err := remoteStore.doInitialFetch(ctx, constructRef(refspec, desc))
 						if err != nil {
 							return fmt.Errorf("error doing initial client fetch: %w", err)
 						}
@@ -564,7 +579,11 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 					if err != nil {
 						return fmt.Errorf("error adding layer job: %w", err)
 					}
-					go fs.premount(premountCtx, l, sources, diffIDMap, layerJob)
+					fs.premounts.Add(1)
+					go func() {
+						defer fs.premounts.Done()
+						fs.premount(premountCtx, l, sources, diffIDMap, layerJob)
+					}()
 				}
 			}
 		}
@@ -573,8 +592,9 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 
 	if err := premountAll(); err != nil {
 		cancel(err)
+		return err
 	}
-	return err
+	return nil
 }
 
 // newBlobSources returns one blob store per registry host, in the order they
