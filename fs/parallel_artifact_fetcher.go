@@ -223,7 +223,23 @@ func (f *parallelArtifactFetcher) download(ctx context.Context, desc ocispec.Des
 		}
 	}
 	if doMultipleFetches {
-		return f.multiRequestFetchWrite(ctx, desc, file, numLoops)
+		err := f.multiRequestFetchWrite(ctx, desc, file, numLoops)
+		if !errors.Is(err, errRangeNotSupported) {
+			return err
+		}
+		// A server that ignores Range answers with the whole layer. All chunk
+		// requests of this layer are done by now. Drop what they wrote and
+		// download the layer with one plain GET. This applies to this layer only.
+		log.G(ctx).WithField("digest", desc.Digest).Warn("server does not support ranged GET requests, downloading the layer with a single request")
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("error rewinding temp ingest file: %w", err)
+		}
+		if err := file.Truncate(0); err != nil {
+			return fmt.Errorf("error truncating temp ingest file: %w", err)
+		}
+		if err := file.Truncate(desc.Size); err != nil {
+			return fmt.Errorf("error truncating temp ingest file: %w", err)
+		}
 	}
 	return f.oneRequestFetchWrite(ctx, desc, file)
 }
@@ -254,10 +270,13 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 		return errors.New("did not pass orasBlobStore type to parallel fetcher")
 	}
 
+	var acquireErr error
 	for i := range numLoops {
-		err := f.layerUnpackJob.AcquireDownload(ctx, 1)
+		// Stop starting chunk requests once one has failed. egCtx is done then.
+		err := f.layerUnpackJob.AcquireDownload(egCtx, 1)
 		if err != nil {
-			return fmt.Errorf("error acquiring semaphore: %w", err)
+			acquireErr = fmt.Errorf("error acquiring semaphore: %w", err)
+			break
 		}
 
 		eg.Go(func() error {
@@ -299,6 +318,10 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 	case <-ctx.Done():
 		err = ctx.Err()
 	case err = <-errCh:
+	}
+	// A chunk failure is the cause of a failed acquire, so it takes precedence.
+	if err == nil {
+		err = acquireErr
 	}
 	return err
 }

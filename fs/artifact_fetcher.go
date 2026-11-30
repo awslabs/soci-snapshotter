@@ -138,7 +138,17 @@ func (r *orasBlobStore) Fetch(ctx context.Context, target ocispec.Descriptor) (i
 	return rc, nil
 }
 
-// GetContentWithRange gets the requested content in the byte range [lower, upper]
+// errRangeNotSupported is returned when the server answers a ranged GET with a
+// 200 and the whole content instead of a 206 and the requested range.
+var errRangeNotSupported = errors.New("server does not support ranged GET requests")
+
+// GetContentWithRange gets the requested content in the byte range [lower, upper].
+// The reply is accepted only if its status is 206, its Content-Range is the
+// requested range and, when present, its Content-Length is the length of the
+// requested range. Only the headers are checked here, a body that ends early is
+// the caller's to handle.
+// A 200 means the server ignored the Range header; the error then wraps
+// errRangeNotSupported.
 func GetContentWithRange(ctx context.Context, realURL string, rt http.RoundTripper, lower, upper int64) (*http.Response, error) {
 	if lower < 0 || upper < lower {
 		return nil, fmt.Errorf("illogical content range [%d, %d]", lower, upper)
@@ -156,11 +166,77 @@ func GetContentWithRange(ctx context.Context, realURL string, rt http.RoundTripp
 		return nil, err
 	}
 
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		if err := checkRangeResponse(resp, lower, upper); err != nil {
+			resp.Body.Close()
+			return nil, fmt.Errorf("error getting range %s: %w", r, err)
+		}
 		return resp, nil
+	case http.StatusOK:
+		resp.Body.Close()
+		return nil, fmt.Errorf("error getting range %s: status %d: %w", r, resp.StatusCode, errRangeNotSupported)
+	default:
+		socihttp.Drain(resp.Body)
+		return nil, fmt.Errorf("error getting range %s: %w: %v", r, sociremote.ErrUnexpectedStatusCode, resp.Status)
 	}
-	socihttp.Drain(resp.Body)
-	return nil, fmt.Errorf("error getting range: %w: %v", sociremote.ErrUnexpectedStatusCode, resp.Status)
+}
+
+// checkRangeResponse checks the Content-Range and Content-Length headers of a
+// 206 response against the requested range [lower, upper].
+func checkRangeResponse(resp *http.Response, lower, upper int64) error {
+	contentRange := resp.Header.Get("Content-Range")
+	first, last, ok := parseContentRange(contentRange)
+	if !ok || first != lower || last != upper {
+		return fmt.Errorf("received Content-Range %q, requested bytes %d-%d", truncateHeader(contentRange), lower, upper)
+	}
+	// ContentLength is -1 when the response does not state it.
+	if want := upper - lower + 1; resp.ContentLength >= 0 && resp.ContentLength != want {
+		return fmt.Errorf("received Content-Length %d, requested %d bytes", resp.ContentLength, want)
+	}
+	return nil
+}
+
+// parseContentRange parses the first and last byte of a Content-Range header
+// of the form "bytes first-last/size", where size can be "*". When size is a
+// number it must be greater than last. The unit is not case-sensitive.
+func parseContentRange(h string) (first, last int64, ok bool) {
+	unit, rest, found := strings.Cut(h, " ")
+	if !found || !strings.EqualFold(unit, "bytes") {
+		return 0, 0, false
+	}
+	span, total, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, false
+	}
+	a, b, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, false
+	}
+	// ParseUint rejects signs. A bit size of 63 keeps the values in int64.
+	f, err1 := strconv.ParseUint(a, 10, 63)
+	l, err2 := strconv.ParseUint(b, 10, 63)
+	if err1 != nil || err2 != nil || f > l {
+		return 0, 0, false
+	}
+	if total != "*" {
+		n, err := strconv.ParseUint(total, 10, 63)
+		if err != nil || n <= l {
+			return 0, 0, false
+		}
+	}
+	return int64(f), int64(l), true
+}
+
+// maxHeaderInError limits how much of a header value from the server an error
+// message repeats.
+const maxHeaderInError = 100
+
+func truncateHeader(h string) string {
+	if len(h) > maxHeaderInError {
+		return h[:maxHeaderInError] + "..."
+	}
+	return h
 }
 
 // FetchRange returns the response body of the range requested.
@@ -225,6 +301,13 @@ func (r *orasBlobStore) doInitialFetch(ctx context.Context, reference string) (b
 	}
 	socihttp.Drain(resp.Body)
 
+	// A 200 means the server ignored the Range header of this first request,
+	// whether or not it advertises Accept-Ranges. Only a 206 shows that ranges work.
+	if resp.StatusCode != http.StatusPartialContent {
+		log.G(ctx).WithField("reference", reference).WithField("status", resp.StatusCode).
+			Warn("registry did not answer the first ranged request with a 206, downloading the layer without ranges")
+		return false, nil
+	}
 	// Check if upstream allows for ranged GET requests
 	if rangeUnit := resp.Header.Get("Accept-Ranges"); rangeUnit == "bytes" {
 		return true, nil
