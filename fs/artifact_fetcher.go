@@ -159,7 +159,8 @@ func GetContentWithRange(ctx context.Context, realURL string, rt http.RoundTripp
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 		return resp, nil
 	}
-	return nil, fmt.Errorf("error getting range: %w", err)
+	socihttp.Drain(resp.Body)
+	return nil, fmt.Errorf("error getting range: %w: %v", sociremote.ErrUnexpectedStatusCode, resp.Status)
 }
 
 // FetchRange returns the response body of the range requested.
