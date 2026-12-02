@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
+	sociremote "github.com/awslabs/soci-snapshotter/fs/remote"
 	"github.com/awslabs/soci-snapshotter/soci"
 	"github.com/awslabs/soci-snapshotter/soci/store"
 	"github.com/containerd/containerd/v2/pkg/reference"
@@ -516,5 +518,34 @@ func TestArtifactFetcherStoreWithLabels(t *testing.T) {
 	expected := map[string]string{"containerd.io/distribution.source.dummy.host": "repo"}
 	if diff := cmp.Diff(expected, localStore.labels[desc.Digest]); diff != "" {
 		t.Fatalf("unexpected labels (-want +got):\n%s", diff)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeTrackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestGetContentWithRangeUnexpectedStatus(t *testing.T) {
+	body := &closeTrackingBody{Reader: strings.NewReader("denied")}
+	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: body}, nil
+	})
+
+	_, err := GetContentWithRange(context.Background(), "https://dummy.host/v2/repo/blobs/sha256:abc", rt, 0, 1)
+	if !errors.Is(err, sociremote.ErrUnexpectedStatusCode) || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected unexpected status code error with 403, got: %v", err)
+	}
+	if !body.closed {
+		t.Fatal("expected response body to be closed")
 	}
 }
