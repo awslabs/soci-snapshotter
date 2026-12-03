@@ -129,6 +129,10 @@ const (
 	// This excludes the use case where we defer to container runtime early in the case of no ztoc.
 	LocalMountFailureCount = "local_mount_failure_count"
 
+	// Number of layers that parallel pull failed to prepare and that the snapshotter
+	// handed back to the container runtime to pull and unpack.
+	ParallelPullFallbackCount = "parallel_pull_fallback_count"
+
 	// Number of errors of span fetch by background fetcher
 	BackgroundSpanFetchFailureCount = "background_span_fetch_failure_count"
 
