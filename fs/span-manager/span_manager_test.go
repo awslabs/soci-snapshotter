@@ -601,25 +601,75 @@ func (w *failingWriter) Commit() error {
 	return w.Writer.Commit()
 }
 
-// fileSpans returns the spans that hold the contents of fileName.
-func fileSpans(t *testing.T, m *SpanManager, toc *ztoc.Ztoc, fileName string) []*span {
-	metadata, err := toc.GetMetadataEntry(fileName)
-	if err != nil {
-		t.Fatalf("failed to get metadata entry: %v", err)
-	}
-	info := m.getSpanInfo(metadata.UncompressedOffset, metadata.UncompressedOffset+metadata.UncompressedSize)
-	return m.spans[info.spanStart : info.spanEnd+1]
+// failingSpanManager is a span manager backed by a memory cache whose
+// writers can be made to fail, plus what the tests need to read through it.
+type failingSpanManager struct {
+	m           *SpanManager
+	toc         *ztoc.Ztoc
+	memCache    cache.BlobCache
+	fc          *failingCache
+	fileName    string
+	content     []byte
+	layerDigest digest.Digest
 }
 
-func TestSpanCacheWriteFailureServesFetchedSpan(t *testing.T) {
+// newFailingSpanManager builds a layer with one file of nSpans spans and a
+// span manager over it whose cache writes fail as requested.
+func newFailingSpanManager(t *testing.T, name string, nSpans int, failWrite, failCommit bool) *failingSpanManager {
+	t.Helper()
 	tRand := testutil.NewTestRand(t)
 	var spanSize compression.Offset = 65536
-	content := tRand.RandomByteData(int64(spanSize) * 2)
-	fileName := "span-cache-write-failure-test"
+	content := tRand.RandomByteData(int64(spanSize) * int64(nSpans))
+	fileName := name + "-file"
 	tarEntries := []testutil.TarEntry{
 		testutil.File(fileName, string(content)),
 	}
+	toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
+	if err != nil {
+		t.Fatalf("failed to create ztoc: %v", err)
+	}
+	memCache := cache.NewMemoryCache()
+	t.Cleanup(func() { memCache.Close() })
+	fc := &failingCache{BlobCache: memCache, failWrite: failWrite, failCommit: failCommit}
+	layerDigest := digest.FromString(name)
+	m, err := New(toc, r, fc, 0, layerDigest)
+	if err != nil {
+		t.Fatalf("failed to create span manager: %v", err)
+	}
+	return &failingSpanManager{
+		m:           m,
+		toc:         toc,
+		memCache:    memCache,
+		fc:          fc,
+		fileName:    fileName,
+		content:     content,
+		layerDigest: layerDigest,
+	}
+}
 
+// fileSpans returns the spans that hold the contents of the test file.
+func (f *failingSpanManager) fileSpans(t *testing.T) []*span {
+	t.Helper()
+	metadata, err := f.toc.GetMetadataEntry(f.fileName)
+	if err != nil {
+		t.Fatalf("failed to get metadata entry: %v", err)
+	}
+	info := f.m.getSpanInfo(metadata.UncompressedOffset, metadata.UncompressedOffset+metadata.UncompressedSize)
+	return f.m.spans[info.spanStart : info.spanEnd+1]
+}
+
+// readFile reads the test file through the span manager and returns how much
+// the span cache write failure metric grew while doing so.
+func (f *failingSpanManager) readFile(t *testing.T) float64 {
+	t.Helper()
+	before := commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, f.layerDigest)
+	got, err := getFileContentFromSpans(f.m, f.toc, f.fileName)
+	assert.Nil(t, err)
+	assert.Equal(t, f.content, got)
+	return commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, f.layerDigest) - before
+}
+
+func TestSpanCacheWriteFailureServesFetchedSpan(t *testing.T) {
 	testCases := []struct {
 		name       string
 		failWrite  bool
@@ -632,32 +682,16 @@ func TestSpanCacheWriteFailureServesFetchedSpan(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
-			if err != nil {
-				t.Fatalf("failed to create ztoc: %v", err)
-			}
 			failing := tc.failWrite || tc.failCommit
-			memCache := cache.NewMemoryCache()
-			defer memCache.Close()
-			fc := &failingCache{BlobCache: memCache, failWrite: tc.failWrite, failCommit: tc.failCommit}
-			layerDigest := digest.FromString("span-cache-write-failure-" + tc.name)
-			m, err := New(toc, r, fc, 0, layerDigest)
-			if err != nil {
-				t.Fatalf("failed to create span manager: %v", err)
-			}
-			spans := fileSpans(t, m, toc, fileName)
+			f := newFailingSpanManager(t, "span-cache-write-failure-"+tc.name, 2, tc.failWrite, tc.failCommit)
+			spans := f.fileSpans(t)
 
 			// read twice: a failed write must not leave the span marked cached,
 			// so the second read fetches and serves it again
 			for i := 0; i < 2; i++ {
-				before := commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, layerDigest)
-				got, err := getFileContentFromSpans(m, toc, fileName)
-				assert.Nil(t, err)
-				assert.Equal(t, content, got)
-				after := commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, layerDigest)
-
+				failures := f.readFile(t)
 				for _, s := range spans {
-					_, cacheErr := memCache.Get(fmt.Sprintf("%d", s.id))
+					_, cacheErr := f.memCache.Get(fmt.Sprintf("%d", s.id))
 					if failing {
 						assert.True(t, s.checkState(unrequested), "span %d should not be marked cached", s.id)
 						assert.NotNil(t, cacheErr, "span %d should not be in the cache", s.id)
@@ -667,9 +701,9 @@ func TestSpanCacheWriteFailureServesFetchedSpan(t *testing.T) {
 					}
 				}
 				if failing {
-					assert.Equal(t, before+float64(len(spans)), after)
+					assert.Equal(t, float64(len(spans)), failures)
 				} else {
-					assert.Equal(t, before, after)
+					assert.Equal(t, float64(0), failures)
 				}
 			}
 		})
@@ -677,85 +711,34 @@ func TestSpanCacheWriteFailureServesFetchedSpan(t *testing.T) {
 }
 
 func TestSpanCacheWriteFailureAfterBackgroundFetch(t *testing.T) {
-	tRand := testutil.NewTestRand(t)
-	var spanSize compression.Offset = 65536
-	content := tRand.RandomByteData(int64(spanSize))
-	fileName := "span-cache-write-failure-bg-test"
-	tarEntries := []testutil.TarEntry{
-		testutil.File(fileName, string(content)),
-	}
-	toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
-	if err != nil {
-		t.Fatalf("failed to create ztoc: %v", err)
-	}
-	memCache := cache.NewMemoryCache()
-	defer memCache.Close()
-	fc := &failingCache{BlobCache: memCache}
-	layerDigest := digest.FromString("span-cache-write-failure-bg")
-	m, err := New(toc, r, fc, 0, layerDigest)
-	if err != nil {
-		t.Fatalf("failed to create span manager: %v", err)
-	}
-	spans := fileSpans(t, m, toc, fileName)
+	f := newFailingSpanManager(t, "span-cache-write-failure-bg", 1, false, false)
+	spans := f.fileSpans(t)
 
 	// bg-fetch the spans with a healthy cache, then fail writes of the uncompressed spans
 	for _, s := range spans {
-		assert.Nil(t, m.FetchSingleSpan(s.id))
+		assert.Nil(t, f.m.FetchSingleSpan(s.id))
 	}
-	fc.failWrite = true
+	f.fc.failWrite = true
 
-	before := commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, layerDigest)
-	got, err := getFileContentFromSpans(m, toc, fileName)
-	assert.Nil(t, err)
-	assert.Equal(t, content, got)
-	after := commonmetrics.GetOperationCount(commonmetrics.SpanCacheWriteFailureCount, layerDigest)
-	assert.Equal(t, before+float64(len(spans)), after)
+	assert.Equal(t, float64(len(spans)), f.readFile(t))
 	for _, s := range spans {
 		assert.True(t, s.checkState(fetched), "span %d should stay fetched", s.id)
 	}
 }
 
 func TestBackgroundFetchReturnsSpanCacheWriteFailure(t *testing.T) {
-	tRand := testutil.NewTestRand(t)
-	var spanSize compression.Offset = 65536
-	tarEntries := []testutil.TarEntry{
-		testutil.File("span-cache-write-failure-bg-error-test", string(tRand.RandomByteData(int64(spanSize)))),
-	}
-	toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
-	if err != nil {
-		t.Fatalf("failed to create ztoc: %v", err)
-	}
-	memCache := cache.NewMemoryCache()
-	defer memCache.Close()
-	m, err := New(toc, r, &failingCache{BlobCache: memCache, failWrite: true}, 0, digest.FromString(""))
-	if err != nil {
-		t.Fatalf("failed to create span manager: %v", err)
-	}
+	f := newFailingSpanManager(t, "span-cache-write-failure-bg-error", 1, true, false)
 
-	err = m.FetchSingleSpan(0)
+	err := f.m.FetchSingleSpan(0)
 	assert.ErrorIs(t, err, errTestCacheWrite)
-	assert.True(t, m.spans[0].checkState(unrequested))
+	assert.True(t, f.m.spans[0].checkState(unrequested))
 }
 
 func TestAddSpanToCacheReturnsCommitError(t *testing.T) {
-	tRand := testutil.NewTestRand(t)
-	var spanSize compression.Offset = 65536
-	tarEntries := []testutil.TarEntry{
-		testutil.File("add-span-commit-error-test", string(tRand.RandomByteData(int64(spanSize)))),
-	}
-	toc, r, err := ztoc.BuildZtocReader(t, tarEntries, gzip.BestCompression, int64(spanSize))
-	if err != nil {
-		t.Fatalf("failed to create ztoc: %v", err)
-	}
-	memCache := cache.NewMemoryCache()
-	defer memCache.Close()
-	m, err := New(toc, r, &failingCache{BlobCache: memCache, failCommit: true}, 0, digest.FromString(""))
-	if err != nil {
-		t.Fatalf("failed to create span manager: %v", err)
-	}
+	f := newFailingSpanManager(t, "add-span-commit-error", 1, false, true)
 
-	err = m.addSpanToCache(0, []byte("span data"))
+	err := f.m.addSpanToCache(0, []byte("span data"))
 	assert.ErrorIs(t, err, errTestCacheCommit)
-	_, err = memCache.Get("0")
+	_, err = f.memCache.Get("0")
 	assert.NotNil(t, err)
 }
