@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796409379919,
+  "lastUpdate": 1796409849109,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -20900,6 +20900,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-node-pullTaskDuration",
             "value": 1.8622,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "prafulgupta6@gmail.com",
+            "name": "Praful Gupta",
+            "username": "prafgup"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "b0ac13a26c9523189ea9333ed8a84f901bac7094",
+          "message": "Retry SOCI index fetch after transient errors\n\nsociContext.Init caches any SOCI index fetch error and the context is\nnever evicted, so one transient failure (401, 5xx, network error) is\nreturned for every later mount of that image until restart.\n\nEvict the context when Init fails with anything other than ErrNotFound\nor ErrAllLazyPullModesDisabled so the next mount retries. A definitive\n\"no index\" result stays cached to avoid refetching the manifest.\n\nSigned-off-by: Praful Gupta <prafulgupta6@gmail.com>",
+          "timestamp": "2026-12-04T13:10:49-05:00",
+          "tree_id": "efb19df418214b7378539b0d9eb5d3ecdbfe03f9",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/b0ac13a26c9523189ea9333ed8a84f901bac7094"
+        },
+        "date": 1796409846017,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-node-lazyTaskDuration",
+            "value": 4.343,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-node-localTaskDuration",
+            "value": 0.516,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-node-pullTaskDuration",
+            "value": 1.9647999999999999,
             "unit": "Seconds",
             "extra": "P90"
           }
