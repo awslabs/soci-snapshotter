@@ -652,14 +652,39 @@ func (t *namespaceTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return t.rt.RoundTrip(req)
 }
 
-// isolatedClient clones client if it's our internal [socihttp.AuthClient]
-// so that this image pull request has an isolated client reference.
+// isolatedClient returns the client that parallel pull downloads layers with. If client
+// uses our internal [socihttp.AuthClient], it is cloned, so that this image pull request
+// has an isolated client reference. Every response body of the returned client fails a
+// read in which no bytes arrive for defaultIdleReadTimeout.
 func isolatedClient(client *http.Client) *http.Client {
+	return isolatedClientWithIdleTimeout(client, defaultIdleReadTimeout)
+}
+
+// isolatedClientWithIdleTimeout is isolatedClient with the given idle timeout for reads of
+// response bodies.
+func isolatedClientWithIdleTimeout(client *http.Client, idle time.Duration) *http.Client {
 	authClient, ok := client.Transport.(*socihttp.AuthClient)
 	if !ok {
-		return client
+		c := *client
+		base := c.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		c.Transport = &idleTimeoutTransport{base: base, idle: idle}
+		return &c
 	}
 	retryClient := resolver.CloneRetryableClient(authClient.Client())
+	// CloneRetryableClient gives the clone a new transport without the configured dial and
+	// response header timeouts. Keep them, so that an attempt to a registry that does not
+	// answer times out and the retrying client retries it. The configured timeout of the
+	// whole request is not kept, because it would also limit how long the download of a
+	// large layer can take. Instead, idleTimeoutTransport bounds the time between bytes of
+	// each response body.
+	base := retryClient.HTTPClient.Transport
+	if t, ok := authClient.Client().HTTPClient.Transport.(*http.Transport); ok {
+		base = t.Clone()
+	}
+	retryClient.HTTPClient.Transport = &idleTimeoutTransport{base: base, idle: idle}
 	// The clone will have a cleaned cache
 	newAuthClient := authClient.CloneWithNewClient(retryClient)
 	// It's worth noting we don't ever directly clear the cache after this.
