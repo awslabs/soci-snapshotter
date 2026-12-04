@@ -508,14 +508,23 @@ func (fs *filesystem) MountParallel(ctx context.Context, mountpoint string, labe
 	})
 }
 
-// mountParallel starts premounting all layers with preload if the image has no jobs
-// associated with it, and then rebases the job of the layer described by desc onto mountpoint.
+// mountParallel starts premounting the layer described by desc and the layers after it
+// with preload if the layer has no job that can still finish, and then rebases the job of
+// the layer onto mountpoint.
 func (fs *filesystem) mountParallel(ctx context.Context, desc ocispec.Descriptor, imageDigest, mountpoint string, preload func() error) error {
-	// If lazy-loading is disabled and the image has no jobs associated with it, start premounting all jobs
-	if !fs.inProgressImageUnpacks.ImageExists(imageDigest) {
+	// If lazy-loading is disabled and this layer has no job that can still finish, start
+	// premounting this layer and the ones after it. A layer whose job was cancelled because
+	// an earlier pull of the image failed gets new jobs, so that a retry can succeed.
+	//
+	// The check and the claim are not atomic. If another pull's job is cancelled in
+	// between, this pull fails once, and the next pull of the layer adds new jobs.
+	if !fs.inProgressImageUnpacks.HasActiveJob(imageDigest, desc.Digest.String()) {
 		if err := preload(); err != nil {
 			return fmt.Errorf("failed to preload layers for image manifest digest %s: %w", imageDigest, err)
 		}
+	}
+	if testHookBeforeClaim != nil {
+		testHookBeforeClaim(imageDigest, desc.Digest.String())
 	}
 
 	err := fs.rebase(ctx, desc.Digest, imageDigest, mountpoint)
@@ -553,6 +562,7 @@ func (fs *filesystem) premountLayers(ctx context.Context, ns string, desc ocispe
 	remoteStore := sources[len(sources)-1]
 
 	premountCtx, cancel := context.WithCancelCause(context.Background())
+	preloadID := fs.inProgressImageUnpacks.NewPreloadID()
 	premountCtx = namespaces.WithNamespace(premountCtx, ns)
 	premountCtx = socihttp.WithCustomHeaders(premountCtx, socihttp.CustomHeaders(ctx))
 
@@ -575,7 +585,7 @@ func (fs *filesystem) premountLayers(ctx context.Context, ns string, desc ocispe
 					}
 				}
 				if startPremounting {
-					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(imageDigest, l.Digest.String(), cancel)
+					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(imageDigest, l.Digest.String(), cancel, withPreloadID(preloadID))
 					if err != nil {
 						return fmt.Errorf("error adding layer job: %w", err)
 					}
@@ -592,6 +602,8 @@ func (fs *filesystem) premountLayers(ctx context.Context, ns string, desc ocispe
 
 	if err := premountAll(); err != nil {
 		cancel(err)
+		// Jobs whose goroutine finished before the cancel would stay behind otherwise.
+		fs.inProgressImageUnpacks.CancelPreload(imageDigest, preloadID, err)
 		return err
 	}
 	return nil
@@ -714,9 +726,23 @@ func (fs *filesystem) premount(ctx context.Context, desc ocispec.Descriptor, sou
 		if err != nil {
 			layerJob.Cancel(err)
 			fs.inProgressImageUnpacks.Remove(layerJob)
+			// The other layers of this preload cannot be used either. Remove the ones
+			// that finished unpacking, which nothing else would remove.
+			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
+		}
+		if testHookBeforePremountResult != nil {
+			testHookBeforePremountResult(layerJob, err)
 		}
 		layerJob.errCh <- err
 		close(layerJob.errCh)
+		// CancelPreload removes only jobs that have finished. If it cancelled this job
+		// while it was finishing, the job is removed here.
+		if err == nil && layerJob.status.Load() == LayerUnpackJobCancelled {
+			fs.inProgressImageUnpacks.Remove(layerJob)
+		}
+		if testHookAfterPremount != nil {
+			testHookAfterPremount(layerJob)
+		}
 	}()
 
 	uncompressedDigest, ok := diffIDMap[desc.Digest.String()]
@@ -754,7 +780,22 @@ func (fs *filesystem) premount(ctx context.Context, desc ocispec.Descriptor, sou
 	return err
 }
 
-func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDigest, mountpoint string) error {
+// rebase claims the job of the layer and moves its unpacked files to mountpoint. The
+// error is a named result so that the deferred cleanup sees every error that is returned.
+// Test hooks. They are nil outside tests, and let tests run another pull's action at
+// the points where parallel pulls of one image interleave.
+var (
+	// testHookBeforeClaim runs in mountParallel between the check for an active job
+	// and the claim of the layer's job.
+	testHookBeforeClaim func(imageDigest, layerDigest string)
+	// testHookBeforePremountResult runs in premount after the last check for a
+	// cancelled context and before the result is sent.
+	testHookBeforePremountResult func(job *layerUnpackJob, err error)
+	// testHookAfterPremount runs when a premount goroutine has finished.
+	testHookAfterPremount func(job *layerUnpackJob)
+)
+
+func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDigest, mountpoint string) (err error) {
 	layerJob, err := fs.inProgressImageUnpacks.Claim(imageDigest, dgst.String())
 	if err != nil {
 		return fmt.Errorf("error attempting to claim job to rebase: %w", err)
@@ -765,6 +806,9 @@ func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDiges
 			layerJob.Cancel(err)
 		}
 		fs.inProgressImageUnpacks.Remove(layerJob)
+		if err != nil {
+			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
+		}
 	}()
 
 	log.G(ctx).WithField("digest", dgst).Debug("claimed layer")
