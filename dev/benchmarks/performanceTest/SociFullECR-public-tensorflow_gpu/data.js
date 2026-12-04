@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796409275299,
+  "lastUpdate": 1796409913690,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -20984,6 +20984,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-tensorflow_gpu-pullTaskDuration",
             "value": 2.2944,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "prafulgupta6@gmail.com",
+            "name": "Praful Gupta",
+            "username": "prafgup"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "b0ac13a26c9523189ea9333ed8a84f901bac7094",
+          "message": "Retry SOCI index fetch after transient errors\n\nsociContext.Init caches any SOCI index fetch error and the context is\nnever evicted, so one transient failure (401, 5xx, network error) is\nreturned for every later mount of that image until restart.\n\nEvict the context when Init fails with anything other than ErrNotFound\nor ErrAllLazyPullModesDisabled so the next mount retries. A definitive\n\"no index\" result stays cached to avoid refetching the manifest.\n\nSigned-off-by: Praful Gupta <prafulgupta6@gmail.com>",
+          "timestamp": "2026-12-04T13:10:49-05:00",
+          "tree_id": "efb19df418214b7378539b0d9eb5d3ecdbfe03f9",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/b0ac13a26c9523189ea9333ed8a84f901bac7094"
+        },
+        "date": 1796409906331,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-lazyTaskDuration",
+            "value": 30.003000000000004,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-localTaskDuration",
+            "value": 2.9632,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-pullTaskDuration",
+            "value": 3.2030000000000003,
             "unit": "Seconds",
             "extra": "P90"
           }
