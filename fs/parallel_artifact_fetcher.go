@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/soci/store"
@@ -379,4 +381,115 @@ func writeToFileRange(file *os.File, rsc io.ReadCloser, lower, upper int64) erro
 	}
 
 	return nil
+}
+
+// errIdleTimeout is the error of a read of a reply body in which no bytes arrived for the
+// idle timeout.
+var errIdleTimeout = errors.New("timed out waiting for the registry to send more bytes")
+
+// defaultIdleReadTimeout is the longest time that one read of a response body of parallel
+// pull waits for bytes. The timer starts again with each read, so it bounds the gap between
+// bytes, not the time to download a layer. Each chunk request has its own response body, so
+// chunks downloaded in parallel time out independently.
+const defaultIdleReadTimeout = 30 * time.Second
+
+// idleTimeoutTransport wraps the body of each response in an idleTimeoutReader, so that a
+// read in which no bytes arrive for idle fails with errIdleTimeout. Each attempt has its own
+// context. The reader cancels it to end a blocked read, and closing the body cancels it.
+type idleTimeoutTransport struct {
+	base http.RoundTripper
+	idle time.Duration
+}
+
+// CloseIdleConnections closes the idle connections of the base transport, as
+// http.Client.CloseIdleConnections expects.
+func (t *idleTimeoutTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func (t *idleTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancel(req.Context())
+	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &cancelOnClose{idleTimeoutReader: newIdleTimeoutReader(resp.Body, cancel, t.idle), cancel: cancel}
+	return resp, nil
+}
+
+// cancelOnClose cancels the request of a reply when the reply is closed.
+type cancelOnClose struct {
+	*idleTimeoutReader
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.idleTimeoutReader.Close()
+	c.cancel()
+	return err
+}
+
+// idleTimeoutReader fails a read of a reply that gets no bytes for idle. The client that
+// parallel pull downloads layers with has no request timeout, so without it a reply that
+// stops sending bytes blocks the download until the pull is cancelled.
+type idleTimeoutReader struct {
+	io.ReadCloser
+	// cancel cancels the request of the reply, which makes the blocked read return.
+	cancel context.CancelFunc
+	idle   time.Duration
+	// afterFunc is time.AfterFunc, except in tests.
+	afterFunc func(time.Duration, func()) stopper
+
+	// mu guards reads and fired. The timer of a read cancels the request only while that
+	// read is in progress, so a timer that fires as its read returns has no effect, even
+	// when the next read has started.
+	mu      sync.Mutex
+	reads   uint64
+	reading bool
+	fired   bool
+}
+
+// stopper is the part of *time.Timer that idleTimeoutReader uses.
+type stopper interface {
+	Stop() bool
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, cancel context.CancelFunc, idle time.Duration) *idleTimeoutReader {
+	return &idleTimeoutReader{
+		ReadCloser: rc,
+		cancel:     cancel,
+		idle:       idle,
+		afterFunc:  func(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) },
+	}
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.reads++
+	read := r.reads
+	r.reading = true
+	r.mu.Unlock()
+	timer := r.afterFunc(r.idle, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.reading && r.reads == read {
+			r.fired = true
+			r.cancel()
+		}
+	})
+	n, err := r.ReadCloser.Read(p)
+	r.mu.Lock()
+	r.reading = false
+	fired := r.fired
+	r.mu.Unlock()
+	timer.Stop()
+	if err != nil && !errors.Is(err, io.EOF) && fired {
+		// Keep the read's own error too, in case it failed for another reason as the
+		// timer fired.
+		err = fmt.Errorf("%w (%s): %w", errIdleTimeout, r.idle, err)
+	}
+	return n, err
 }
