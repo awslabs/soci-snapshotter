@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796410299669,
+  "lastUpdate": 1796426787090,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21107,6 +21107,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-busybox-pullTaskDuration",
             "value": 1.686,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kliukovkin@gmail.com",
+            "name": "Georgii Kliukovkin",
+            "username": "kliukovkin"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "98c5158a65337abad2a5ec599a5dbe4639e1b9b3",
+          "message": "fs/span-manager: share setup between span cache failure tests\n\nThe four tests added for the span cache write failure built the same\nlayer, cache and span manager by hand. Move that into a helper that\nalso reads the file back and reports how much the failure metric grew,\nso each test states only what it checks.\n\nSigned-off-by: Georgii Kliukovkin <kliukovkin@gmail.com>",
+          "timestamp": "2026-12-04T17:44:50-05:00",
+          "tree_id": "22a46f4ac2f7b0da23b3f851c716d86f8559e4dd",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/98c5158a65337abad2a5ec599a5dbe4639e1b9b3"
+        },
+        "date": 1796426779861,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-busybox-lazyTaskDuration",
+            "value": 0.013,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-busybox-localTaskDuration",
+            "value": 0.007,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-busybox-pullTaskDuration",
+            "value": 1.0614,
             "unit": "Seconds",
             "extra": "P90"
           }
