@@ -174,6 +174,7 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
+	removeStaleSpanCaches(filepath.Join(root, spanCacheDirName))
 
 	var prefetchSem *semaphore.Weighted
 	if cfg.PrefetchConfig.Enable && cfg.PrefetchConfig.MaxConcurrency > 0 {
@@ -243,6 +244,45 @@ func newCache(root string, cacheType string, cfg config.FSConfig) (cache.BlobCac
 	)
 }
 
+// spanCacheDirName is the directory under the resolver root that holds one
+// temporary directory per resolved layer for its span cache.
+const spanCacheDirName = "spancache"
+
+// removeStaleSpanCaches removes every span cache directory left under dir.
+// Each resolved layer gets a fresh temporary directory there and removes it
+// when the layer is closed, so at startup nothing under dir belongs to a
+// live layer: whatever is left was orphaned by a previous process that did
+// not shut down cleanly, and would otherwise sit on disk until the root is
+// wiped by hand.
+func removeStaleSpanCaches(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logrus.WithField("dir", dir).WithError(err).Warn("failed to list stale span caches")
+		}
+		return
+	}
+	var removed int
+	var size int64
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				size += info.Size()
+			}
+			return nil
+		})
+		if err := os.RemoveAll(path); err != nil {
+			logrus.WithField("path", path).WithError(err).Warn("failed to remove stale span cache")
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		logrus.WithFields(logrus.Fields{"dir": dir, "count": removed, "bytes": size}).Info("removed stale span caches")
+	}
+}
+
 func (r *Resolver) Evict(name string) {
 	r.layerCacheMu.Lock()
 	r.layerCache.Remove(name)
@@ -286,7 +326,7 @@ func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, ref
 	commonmetrics.IncOperationCount(commonmetrics.ResolveCacheMiss, desc.Digest)
 	log.G(ctx).Debugf("resolving")
 
-	spanCache, err := newCache(filepath.Join(r.rootDir, "spancache"), r.config.FSCacheType, r.config)
+	spanCache, err := newCache(filepath.Join(r.rootDir, spanCacheDirName), r.config.FSCacheType, r.config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create span manager cache: %w", err)
 	}
