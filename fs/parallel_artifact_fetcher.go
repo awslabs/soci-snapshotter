@@ -23,6 +23,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/soci/store"
@@ -41,7 +42,16 @@ type parallelArtifactFetcher struct {
 	// fallbacks are tried in order if downloading from remoteStore fails,
 	// e.g. the image registry after a mirror.
 	fallbacks []*orasBlobStore
+	// idleReadTimeout is how long a download waits for more bytes of a reply
+	// before it fails.
+	idleReadTimeout time.Duration
 }
+
+// defaultIdleReadTimeout is the idleReadTimeout of a new parallelArtifactFetcher.
+const defaultIdleReadTimeout = 30 * time.Second
+
+// errIdleTimeout is the error of a download whose reply sent no bytes for idleReadTimeout.
+var errIdleTimeout = errors.New("timed out waiting for the registry to send more bytes")
 
 // Constructs a new artifact fetcher
 // Takes in the image reference, the local store and the resolver
@@ -61,6 +71,7 @@ func newParallelArtifactFetcher(
 		layerUnpackJob:  layerUnpackJob,
 		chunkSize:       chunkSize,
 		verifier:        verifier,
+		idleReadTimeout: defaultIdleReadTimeout,
 	}, nil
 }
 
@@ -236,11 +247,13 @@ func (f *parallelArtifactFetcher) oneRequestFetchWrite(ctx context.Context, desc
 	}
 	defer f.layerUnpackJob.ReleaseDownload(1)
 
-	rc, err := f.remoteStore.Fetch(ctx, desc)
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	defer cancelReq()
+	rc, err := f.remoteStore.Fetch(reqCtx, desc)
 	if err != nil {
 		return fmt.Errorf("error fetching from remote: %w", err)
 	}
-	return writeToEntireFile(file, rc)
+	return writeToEntireFile(file, newIdleTimeoutReader(rc, cancelReq, f.idleReadTimeout))
 }
 
 // multiRequestFetchWrite will make parallel calls to the upstream repo for chunks of the file and buffer it from the given file descriptor.
@@ -264,10 +277,13 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 			defer f.layerUnpackJob.ReleaseDownload(1)
 
 			lower, upper := f.getRange(i, desc.Size)
-			rc, err := blobStore.FetchRange(egCtx, reference, lower, upper)
+			reqCtx, cancelReq := context.WithCancel(egCtx)
+			defer cancelReq()
+			body, err := blobStore.FetchRange(reqCtx, reference, lower, upper)
 			if err != nil {
 				return err
 			}
+			rc := newIdleTimeoutReader(body, cancelReq, f.idleReadTimeout)
 
 			errCh := make(chan error, 1)
 			defer close(errCh)
@@ -335,4 +351,44 @@ func writeToFileRange(file *os.File, rsc io.ReadCloser, lower, upper int64) erro
 	}
 
 	return nil
+}
+
+// idleTimeoutReader fails a read of a reply that gets no bytes for idle. The client that
+// parallel pull downloads layers with has no request timeout, so without it a reply that
+// stops sending bytes blocks the download until the pull is cancelled.
+type idleTimeoutReader struct {
+	io.ReadCloser
+	// cancel cancels the request of the reply, which makes the blocked read return.
+	cancel context.CancelFunc
+	idle   time.Duration
+	fired  atomic.Bool
+	// afterFunc is time.AfterFunc, except in tests.
+	afterFunc func(time.Duration, func()) stopper
+}
+
+// stopper is the part of *time.Timer that idleTimeoutReader uses.
+type stopper interface {
+	Stop() bool
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, cancel context.CancelFunc, idle time.Duration) *idleTimeoutReader {
+	return &idleTimeoutReader{
+		ReadCloser: rc,
+		cancel:     cancel,
+		idle:       idle,
+		afterFunc:  func(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) },
+	}
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := r.afterFunc(r.idle, func() {
+		r.fired.Store(true)
+		r.cancel()
+	})
+	n, err := r.ReadCloser.Read(p)
+	timer.Stop()
+	if err != nil && err != io.EOF && r.fired.Load() {
+		err = fmt.Errorf("%w (%s)", errIdleTimeout, r.idle)
+	}
+	return n, err
 }
