@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796409927544,
+  "lastUpdate": 1796410302241,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21148,6 +21148,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-tensorflow-pullTaskDuration",
             "value": 2.3956,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "rsafonseca@gmail.com",
+            "name": "Rafael da Fonseca",
+            "username": "rsafonseca"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "eb1aa184b4042f8b9b2fc70577ca4b7737e01b0d",
+          "message": "snapshot: add an option to mount active snapshots with overlayfs volatile\n\nAdd [snapshotter] enable_overlayfs_volatile (default: false). When it is\non, the overlay mount of an active snapshot gets the overlayfs \"volatile\"\noption, so unmounting a container's rootfs does not sync the whole upper\nfilesystem. On a node that unpacks many images at once, that sync can\nhold a container exit for many seconds while dirty image data is written\nback.\n\nOnly the overlay mount of an active snapshot gets the option. Bind mounts\nand read-only views do not, because a volatile upper directory cannot be\nmounted again.\n\nSigned-off-by: Rafael da Fonseca <rsafonseca@gmail.com>",
+          "timestamp": "2026-12-04T13:11:29-05:00",
+          "tree_id": "790144e0583a02c3a298ca4acd68099093cafa99",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/eb1aa184b4042f8b9b2fc70577ca4b7737e01b0d"
+        },
+        "date": 1796410297445,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-tensorflow-lazyTaskDuration",
+            "value": 9.046000000000001,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow-localTaskDuration",
+            "value": 2.2816,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow-pullTaskDuration",
+            "value": 2.4042,
             "unit": "Seconds",
             "extra": "P90"
           }
