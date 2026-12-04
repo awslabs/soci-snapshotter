@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796340442315,
+  "lastUpdate": 1796346157361,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -20859,6 +20859,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-rabbitmq-pullTaskDuration",
             "value": 1.5158,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "michael.zappa@gmail.com",
+            "name": "Michael Zappa",
+            "username": "MikeZappa87"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "92d3046afce6b473b492b230984fab0e95f54a58",
+          "message": "fix deadlock with content store\n\nSigned-off-by: Michael Zappa <michael.zappa@gmail.com>",
+          "timestamp": "2026-12-03T18:52:43-05:00",
+          "tree_id": "69d9aaa536421c33542818a7534f370ab64e6a32",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/92d3046afce6b473b492b230984fab0e95f54a58"
+        },
+        "date": 1796346153840,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-rabbitmq-lazyTaskDuration",
+            "value": 14.1752,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-rabbitmq-localTaskDuration",
+            "value": 9.908199999999999,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-rabbitmq-pullTaskDuration",
+            "value": 0.9994,
             "unit": "Seconds",
             "extra": "P90"
           }
