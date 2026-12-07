@@ -73,8 +73,9 @@ For zstd, a checkpoint stores only the part of the decompression window that its
 so the zInfo stays small at the default compression levels but grows with higher levels.
 zstd layers that use a window larger than 8 MiB (for example `zstd --long` or `--ultra`)
 or a dictionary are not indexed and are pulled without lazy loading.
-A zstd layer is also not indexed if its zInfo would be larger than half of the compressed layer,
-which can happen when the layer contains many copies of the same data.
+A zstd layer is also not indexed if its zInfo would be larger than a gzip zInfo with the same span size
+plus half of the compressed layer.
+This can happen when the layer contains many copies of the same data, or with small span sizes.
 
 The following figure builds a data model for a layer TAR and its zTOC:
 

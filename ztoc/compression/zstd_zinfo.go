@@ -20,18 +20,22 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"os"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	zinfo_flatbuffers "github.com/awslabs/soci-snapshotter/ztoc/compression/fbs/zinfo"
 	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sync/errgroup"
 )
 
 // ZstdZinfo implements the `Zinfo` interface for zstd compressed streams.
@@ -83,22 +87,21 @@ const (
 	// checkpoint stores. Above it, the ranges are merged with larger gaps.
 	zstdMaxHistoryRanges = 1 << 16
 
-	// zstdMaxZinfoRatio limits the size of the checkpoint histories to the
-	// compressed layer size divided by this value. Data that repeats within
-	// the window, such as copies of a file, can make every span reference
-	// most of the window, and the zinfo would be larger than the layer.
-	zstdMaxZinfoRatio = 2
-
-	// zstdMinHistoryBudget is the history size per checkpoint that is always
-	// allowed, whatever the compressed layer size.
-	zstdMinHistoryBudget = 64 << 10
-
-	// zstdMaxConcurrentDecodes limits the number of spans decoded at the
-	// same time. A decode that starts inside a frame needs memory for the
-	// checkpoint dictionary and the decoder's window, up to about three
-	// windows.
-	zstdMaxConcurrentDecodes = 4
+	// The checkpoint histories may use zstdHistoryBudgetPerCheckpoint bytes
+	// per checkpoint, which is what a gzip checkpoint stores, plus the
+	// compressed layer size divided by zstdMaxZinfoRatio. Data that repeats
+	// within the window, such as copies of a file, can make every span
+	// reference most of the window, and the zinfo would be larger than the
+	// layer.
+	zstdHistoryBudgetPerCheckpoint = 32 << 10
+	zstdMaxZinfoRatio              = 2
 )
+
+// DefaultMaxConcurrentZstdDecodes is the default number of spans of zstd
+// layers that can be decompressed at the same time. A decode that starts
+// inside a frame needs memory for the checkpoint dictionary and the
+// decoder's window, up to about three windows.
+const DefaultMaxConcurrentZstdDecodes = 4
 
 // A Huffman tree description with two symbols. It is used in a checkpoint
 // when no Huffman table was set in the frame yet, because a dictionary must
@@ -109,31 +112,67 @@ var zstdHistoryEncoder = sync.OnceValues(func() (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedDefault))
 })
 
-// zstdDecoder decodes spans that start at the beginning of a frame.
-var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
-	return zstd.NewReader(nil,
-		zstd.WithDecoderConcurrency(zstdMaxConcurrentDecodes),
-		zstd.WithDecoderMaxWindow(zstdMaxWindowSize))
-})
+var zstdSpanCRCTable = crc64.MakeTable(crc64.ECMA)
 
-// zstdHistoryDecoder decodes checkpoint histories. A history holds at most a
-// window of bytes plus the range list, so its decoded size is limited.
-var zstdHistoryDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
-	return zstd.NewReader(nil,
-		zstd.WithDecoderConcurrency(zstdMaxConcurrentDecodes),
-		zstd.WithDecoderMaxMemory(4*zstdMaxWindowSize))
-})
+// zstdDecodeSlot holds the decoders for one span decode. The decoders are
+// created when they are first needed.
+type zstdDecodeSlot struct {
+	span    *zstd.Decoder
+	history *zstd.Decoder
+}
 
-// zstdDictDecoders holds the decoders that decode spans with a checkpoint
-// dictionary. A decoder is created when it is first needed. Taking one from
-// the channel limits the number of these decodes that run at the same time.
-var zstdDictDecoders = func() chan *zstd.Decoder {
-	c := make(chan *zstd.Decoder, zstdMaxConcurrentDecodes)
-	for range zstdMaxConcurrentDecodes {
-		c <- nil
+func (s *zstdDecodeSlot) spanDecoder() (*zstd.Decoder, error) {
+	if s.span == nil {
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(zstdMaxWindowSize),
+			zstd.WithDecodeAllCapLimit(true))
+		if err != nil {
+			return nil, err
+		}
+		s.span = dec
 	}
-	return c
-}()
+	return s.span, nil
+}
+
+// historyDecoder returns the decoder for checkpoint histories. A history
+// holds at most a window of bytes plus the range list, so its decoded size
+// is limited.
+func (s *zstdDecodeSlot) historyDecoder() (*zstd.Decoder, error) {
+	if s.history == nil {
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(4*zstdMaxWindowSize))
+		if err != nil {
+			return nil, err
+		}
+		s.history = dec
+	}
+	return s.history, nil
+}
+
+// zstdDecodeSlots holds the slots for span decodes. Taking a slot from the
+// channel limits the number of decodes that run at the same time.
+var zstdDecodeSlots atomic.Pointer[chan *zstdDecodeSlot]
+
+func init() {
+	SetMaxConcurrentZstdDecodes(DefaultMaxConcurrentZstdDecodes)
+}
+
+// SetMaxConcurrentZstdDecodes sets the number of spans of zstd layers that
+// can be decompressed at the same time in this process. If n is less than 1,
+// DefaultMaxConcurrentZstdDecodes is used. Decodes that are in progress are
+// not interrupted.
+func SetMaxConcurrentZstdDecodes(n int) {
+	if n < 1 {
+		n = DefaultMaxConcurrentZstdDecodes
+	}
+	slots := make(chan *zstdDecodeSlot, n)
+	for range n {
+		slots <- &zstdDecodeSlot{}
+	}
+	zstdDecodeSlots.Store(&slots)
+}
 
 // newZstdZinfo creates a new instance of `ZstdZinfo` from serialized bytes.
 func newZstdZinfo(zinfoBytes []byte) (zinfo *ZstdZinfo, err error) {
@@ -294,8 +333,8 @@ func newZstdZinfoFromFile(zstdFile string, spanSize int64) (*ZstdZinfo, error) {
 	}
 	merge()
 
-	// Pass 2: decompress the stream and copy the referenced window bytes
-	// into each checkpoint.
+	// Pass 2: decompress the stream, copy the referenced window bytes into
+	// each checkpoint and compute the checksum of each span.
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
@@ -305,11 +344,17 @@ func newZstdZinfoFromFile(zstdFile string, spanSize int64) (*ZstdZinfo, error) {
 	}
 	defer dec.Close()
 	hist := newZstdRing(maxWin)
+	spanHash := crc64.New(zstdSpanCRCTable)
+	spanSums := make([]uint64, len(cps))
 	var historySize int64
-	historyBudget := max(int64(compressedSize)/zstdMaxZinfoRatio, int64(len(cps))*zstdMinHistoryBudget)
+	historyBudget := int64(compressedSize)/zstdMaxZinfoRatio + int64(len(cps))*zstdHistoryBudgetPerCheckpoint
 	for i := range cps {
-		if _, err := io.CopyN(hist, dec, cps[i].uncompressedOffset-hist.offset); err != nil {
+		if _, err := io.CopyN(io.MultiWriter(hist, spanHash), dec, cps[i].uncompressedOffset-hist.offset); err != nil {
 			return nil, fmt.Errorf("could not decompress zstd stream: %w", err)
+		}
+		if i > 0 {
+			spanSums[i-1] = spanHash.Sum64()
+			spanHash.Reset()
 		}
 		if err := cps[i].setHistory(hist, ranges[i]); err != nil {
 			return nil, err
@@ -317,23 +362,69 @@ func newZstdZinfoFromFile(zstdFile string, spanSize int64) (*ZstdZinfo, error) {
 		ranges[i] = nil
 		historySize += int64(len(cps[i].history))
 		if historySize > historyBudget {
-			return nil, fmt.Errorf("%w: checkpoint histories exceed %d bytes", ErrUnsupportedZstdFeature, historyBudget)
+			return nil, fmt.Errorf("%w: zinfo would be too large, checkpoint histories exceed %d bytes", ErrUnsupportedZstdFeature, historyBudget)
 		}
 	}
 	// Read the rest of the stream so that the decoder verifies the checksums.
-	rest, err := io.Copy(io.Discard, dec)
+	rest, err := io.Copy(spanHash, dec)
 	if err != nil {
 		return nil, fmt.Errorf("could not decompress zstd stream: %w", err)
 	}
 	if hist.offset+rest != int64(uncompressedSize) {
 		return nil, fmt.Errorf("zstd stream decompresses to %d bytes, parsed %d", hist.offset+rest, uncompressedSize)
 	}
+	spanSums[len(cps)-1] = spanHash.Sum64()
 
-	return &ZstdZinfo{
+	zinfo := &ZstdZinfo{
 		version:     zstdZinfoVersion,
 		spanSize:    spanSize,
 		checkpoints: cps,
-	}, nil
+	}
+	if err := zinfo.verifySpans(f, int64(compressedSize), int64(uncompressedSize), spanSums); err != nil {
+		return nil, err
+	}
+	return zinfo, nil
+}
+
+// verifySpans decompresses each span from its checkpoint and compares the
+// checksum of the result with the checksum from the full decompression. If
+// the stream uses window bytes that the checkpoint does not hold, the span
+// decompresses to wrong data of the correct size. This check finds that
+// when the index is built, and the layer is not indexed.
+func (i *ZstdZinfo) verifySpans(r io.ReaderAt, compressedSize, uncompressedSize int64, sums []uint64) error {
+	g, ctx := errgroup.WithContext(context.Background())
+	g.SetLimit(cap(*zstdDecodeSlots.Load()))
+	for id := range i.checkpoints {
+		if ctx.Err() != nil {
+			break
+		}
+		c := &i.checkpoints[id]
+		compEnd, uncompEnd := compressedSize, uncompressedSize
+		if id < len(i.checkpoints)-1 {
+			compEnd, uncompEnd = i.checkpoints[id+1].compressedOffset, i.checkpoints[id+1].uncompressedOffset
+		}
+		if uncompEnd == c.uncompressedOffset {
+			continue
+		}
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+			buf := make([]byte, compEnd-c.compressedOffset)
+			if _, err := r.ReadAt(buf, c.compressedOffset); err != nil {
+				return fmt.Errorf("could not read span %d: %w", id, err)
+			}
+			data, err := i.ExtractDataFromBuffer(buf, Offset(uncompEnd-c.uncompressedOffset), Offset(c.uncompressedOffset), SpanID(id))
+			if err != nil {
+				return fmt.Errorf("%w: span %d cannot be decompressed from its checkpoint: %w", ErrUnsupportedZstdFeature, id, err)
+			}
+			if crc64.Checksum(data, zstdSpanCRCTable) != sums[id] {
+				return fmt.Errorf("%w: span %d decompressed from its checkpoint does not match the layer data", ErrUnsupportedZstdFeature, id)
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }
 
 func newZstdCheckpoint(frame *zstdFrameHeader, compOff, uncompOff, framePos int64, s *zstdBlockState) zstdCheckpoint {
@@ -435,11 +526,7 @@ func (c *zstdCheckpoint) setHistory(hist *zstdRing, ranges [][2]int64) error {
 
 // dictionary returns the zstd dictionary that holds the decoder state of the
 // checkpoint. RFC 8878 5.
-func (c *zstdCheckpoint) dictionary() ([]byte, error) {
-	hdec, err := zstdHistoryDecoder()
-	if err != nil {
-		return nil, err
-	}
+func (c *zstdCheckpoint) dictionary(hdec *zstd.Decoder) ([]byte, error) {
 	b, err := hdec.DecodeAll(c.history, nil)
 	if err != nil {
 		return nil, fmt.Errorf("could not decompress checkpoint history: %w", err)
@@ -617,9 +704,27 @@ func (i *ZstdZinfo) ExtractDataFromBuffer(compressedBuf []byte, uncompressedSize
 			return nil, fmt.Errorf("compressed buffer does not hold span %d", id)
 		}
 		n := len(out)
-		var err error
-		out, err = c.decode(compressedBuf[cs:ce], out)
+		// Limit the output to the size of the span, so that corrupt data
+		// cannot decompress to more. The size of the last span is not known,
+		// so its output is limited to the requested data plus one block.
+		limit := want - int64(n) + zstdMaxBlockSize
+		if id < i.MaxSpanID() {
+			limit = i.checkpoints[id+1].uncompressedOffset - c.uncompressedOffset
+		}
+		// The decoder sees only the capacity for this span. Keep the rest
+		// of the grown buffer for the next spans, so that the data that was
+		// decoded already is not copied again.
+		grown := slices.Grow(out, int(limit))
+		res, err := c.decode(compressedBuf[cs:ce], grown[:n:n+int(limit)])
+		if len(res) <= n+int(limit) {
+			out = grown[:len(res)]
+		} else {
+			out = res
+		}
 		if err != nil {
+			if id == i.MaxSpanID() && int64(len(out)) >= want {
+				break
+			}
 			return nil, err
 		}
 		if id < i.MaxSpanID() && int64(len(out)-n) != i.checkpoints[id+1].uncompressedOffset-c.uncompressedOffset {
@@ -749,16 +854,9 @@ func (c *zstdCheckpoint) decode(buf []byte, out []byte) ([]byte, error) {
 		seg[hdr+lastHeader-segStart] |= 1
 
 		var err error
-		if useDict {
-			out, err = c.decodeWithDictionary(seg, out)
-		} else {
-			var dec *zstd.Decoder
-			if dec, err = zstdDecoder(); err == nil {
-				out, err = dec.DecodeAll(seg, out)
-			}
-		}
+		out, err = c.decodeSegment(seg, out, useDict)
 		if err != nil {
-			return nil, fmt.Errorf("could not decompress span at offset %d: %w", c.compressedOffset, err)
+			return out, fmt.Errorf("could not decompress span at offset %d: %w", c.compressedOffset, err)
 		}
 
 		if !last {
@@ -784,29 +882,37 @@ func (c *zstdCheckpoint) decode(buf []byte, out []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (c *zstdCheckpoint) decodeWithDictionary(seg, out []byte) ([]byte, error) {
-	dec := <-zstdDictDecoders
-	defer func() { zstdDictDecoders <- dec }()
-	dict, err := c.dictionary()
-	if err != nil {
-		return nil, err
-	}
-	if dec == nil {
-		dec, err = zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxWindow(zstdMaxWindowSize))
+func (c *zstdCheckpoint) decodeSegment(seg, out []byte, useDict bool) ([]byte, error) {
+	slots := *zstdDecodeSlots.Load()
+	slot := <-slots
+	defer func() { slots <- slot }()
+	var dict []byte
+	if useDict {
+		hdec, err := slot.historyDecoder()
 		if err != nil {
 			return nil, err
 		}
+		if dict, err = c.dictionary(hdec); err != nil {
+			return nil, err
+		}
+	}
+	dec, err := slot.spanDecoder()
+	if err != nil {
+		return nil, err
+	}
+	if dict == nil {
+		return dec.DecodeAll(seg, out)
 	}
 	if err := dec.ResetWithOptions(nil, zstd.WithDecoderDicts(dict)); err != nil {
 		return nil, fmt.Errorf("could not load checkpoint dictionary: %w", err)
 	}
 	out, err = dec.DecodeAll(seg, out)
-	// Don't keep the dictionary while the decoder is idle.
+	// Don't keep the dictionary while the decoder is idle. The decoder
+	// releases the dictionary content only when it decodes again.
 	if derr := dec.ResetWithOptions(nil, zstd.WithDecoderDictDelete()); derr != nil && err == nil {
 		err = derr
 	}
+	_, _ = dec.DecodeAll(nil, nil)
 	return out, err
 }
 

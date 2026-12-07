@@ -41,7 +41,11 @@ func TarProviderGzip(compressedReader *os.File) (io.Reader, error) {
 
 // TarProviderZstd creates a tar reader from zstd reader.
 func TarProviderZstd(compressedReader *os.File) (io.Reader, error) {
-	return zstd.NewReader(bufio.NewReaderSize(compressedReader, 1<<20))
+	dec, err := zstd.NewReader(bufio.NewReaderSize(compressedReader, 1<<20), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	return dec.IOReadCloser(), nil
 }
 
 // TarProviderTar return the tar file directly as the input to
@@ -106,6 +110,9 @@ func (tb TocBuilder) getFileMetadata(algorithm, filename string) ([]FileMetadata
 	compressTarReader, err := tb.tarProviders[algorithm](compressFile)
 	if err != nil {
 		return nil, 0, err
+	}
+	if c, ok := compressTarReader.(io.Closer); ok {
+		defer c.Close()
 	}
 
 	md, uncompressFileSize, err := metadataFromTarReader(compressTarReader)

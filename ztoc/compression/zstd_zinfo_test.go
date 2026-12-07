@@ -21,9 +21,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc64"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -78,6 +80,16 @@ func skippableFrame(payload []byte) []byte {
 	b := binary.LittleEndian.AppendUint32(nil, zstdSkippableMagic+3)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(payload)))
 	return append(b, payload...)
+}
+
+func testHistoryDecoder(t *testing.T) *zstd.Decoder {
+	t.Helper()
+	dec, err := (&zstdDecodeSlot{}).historyDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dec.Close)
+	return dec
 }
 
 func writeTemp(t *testing.T, b []byte) string {
@@ -328,6 +340,143 @@ func TestZstdZinfoUnsupportedFeatures(t *testing.T) {
 	}
 }
 
+func TestZstdZinfoDecompressionBomb(t *testing.T) {
+	data := compressibleData(1, 3<<20)
+	compressed := zstdCompress(t, data, zstd.WithWindowSize(8<<20))
+	zinfo, err := newZstdZinfoFromFile(writeTemp(t, compressed), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileSize, size := Offset(len(compressed)), Offset(len(data))
+	// 2048 RLE blocks of 128 KiB decompress to 256 MiB.
+	var bomb []byte
+	for i := range 2048 {
+		h := uint32(zstdMaxBlockSize)<<3 | zstdBlockRLE<<1
+		if i == 2047 {
+			h |= 1
+		}
+		bomb = append(bomb, byte(h), byte(h>>8), byte(h>>16), 'A')
+	}
+	for _, id := range []SpanID{0, zinfo.MaxSpanID()} {
+		cs, ce := zinfo.StartCompressedOffset(id), zinfo.EndCompressedOffset(id, fileSize)
+		us, ue := zinfo.StartUncompressedOffset(id), zinfo.EndUncompressedOffset(id, size)
+		buf := slices.Clone(bomb)
+		if zinfo.checkpoints[id].frameHasChecksum {
+			buf = append(buf, 0, 0, 0, 0)
+		}
+		buf = append(buf, skippableFrame(make([]byte, int(ce-cs)-len(buf)-8))...)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got, _ := zinfo.ExtractDataFromBuffer(buf, ue-us, us, id)
+		runtime.ReadMemStats(&after)
+		if len(got) > int(ue-us) {
+			t.Fatalf("span %d: got %d bytes, span holds %d", id, len(got), ue-us)
+		}
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+			t.Fatalf("span %d: decoding allocated %d bytes", id, alloc)
+		}
+	}
+}
+
+func TestZstdZinfoVerifiesSpans(t *testing.T) {
+	t.Parallel()
+	data := compressibleData(5, 4<<20)
+	compressed := zstdCompress(t, data, zstd.WithWindowSize(8<<20))
+	path := writeTemp(t, compressed)
+	zinfo, err := newZstdZinfoFromFile(path, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sums := make([]uint64, len(zinfo.checkpoints))
+	for id := range zinfo.checkpoints {
+		end := int64(len(data))
+		if id < len(zinfo.checkpoints)-1 {
+			end = zinfo.checkpoints[id+1].uncompressedOffset
+		}
+		sums[id] = crc64.Checksum(data[zinfo.checkpoints[id].uncompressedOffset:end], zstdSpanCRCTable)
+	}
+	verify := func() error {
+		return zinfo.verifySpans(f, int64(len(compressed)), int64(len(data)), sums)
+	}
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Change the last window byte that span 1 references, as if the index
+	// builder stored the wrong bytes. The span still decompresses to the
+	// correct size.
+	c := &zinfo.checkpoints[1]
+	hist, err := testHistoryDecoder(t).DecodeAll(c.history, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hist[len(hist)-1] ^= 0xff
+	enc, err := zstdHistoryEncoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.history = enc.EncodeAll(hist, nil)
+	if err := verify(); !errors.Is(err, ErrUnsupportedZstdFeature) {
+		t.Fatalf("got error %v, want ErrUnsupportedZstdFeature", err)
+	}
+}
+
+func TestSetMaxConcurrentZstdDecodes(t *testing.T) {
+	t.Cleanup(func() { SetMaxConcurrentZstdDecodes(DefaultMaxConcurrentZstdDecodes) })
+	data := compressibleData(6, 2<<20)
+	compressed := zstdCompress(t, data, zstd.WithWindowSize(8<<20))
+	for _, tc := range []struct{ n, want int }{{1, 1}, {9, 9}, {0, DefaultMaxConcurrentZstdDecodes}, {-1, DefaultMaxConcurrentZstdDecodes}} {
+		SetMaxConcurrentZstdDecodes(tc.n)
+		if got := cap(*zstdDecodeSlots.Load()); got != tc.want {
+			t.Fatalf("SetMaxConcurrentZstdDecodes(%d): %d slots, want %d", tc.n, got, tc.want)
+		}
+		zinfo, err := newZstdZinfoFromFile(writeTemp(t, compressed), 256<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := zinfo.ExtractDataFromBuffer(compressed[zinfo.StartCompressedOffset(0):], Offset(len(data)), 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("SetMaxConcurrentZstdDecodes(%d): wrong data", tc.n)
+		}
+	}
+}
+
+func TestZstdZinfoMultiSpanExtractAllocations(t *testing.T) {
+	data := compressibleData(7, 8<<20)
+	compressed := zstdCompress(t, data, zstd.WithWindowSize(64<<10))
+	zinfo, err := newZstdZinfoFromFile(writeTemp(t, compressed), 64<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zinfo.MaxSpanID() < 50 {
+		t.Fatalf("got %d spans, want more than 50", zinfo.MaxSpanID()+1)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, err := zinfo.ExtractDataFromBuffer(compressed[zinfo.StartCompressedOffset(0):], Offset(len(data)), 0, 0)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("wrong data")
+	}
+	// The output buffer and the per-span dictionaries take a few times the
+	// data size. Copying the output again for every span would take about
+	// half the number of spans times the data size.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8*uint64(len(data)) {
+		t.Fatalf("extracting %d bytes allocated %d bytes", len(data), alloc)
+	}
+}
+
 func TestMergeZstdRanges(t *testing.T) {
 	t.Parallel()
 	ranges := [][2]int64{{30, 40}, {0, 10}, {12, 20}, {5, 8}, {100, 101}}
@@ -450,7 +599,7 @@ func TestZstdCheckpointInvalidHistory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			c := zstdCheckpoint{windowSize: 1 << 20, history: tc.history}
-			if _, err := c.dictionary(); err == nil {
+			if _, err := c.dictionary(testHistoryDecoder(t)); err == nil {
 				t.Fatal("expected an error")
 			}
 		})
@@ -491,7 +640,7 @@ func TestZstdCheckpointDictionary(t *testing.T) {
 	if err := c.setHistory(ring, [][2]int64{{10, 20}, {4000, 4990}}); err != nil {
 		t.Fatal(err)
 	}
-	dict, err := c.dictionary()
+	dict, err := c.dictionary(testHistoryDecoder(t))
 	if err != nil {
 		t.Fatal(err)
 	}

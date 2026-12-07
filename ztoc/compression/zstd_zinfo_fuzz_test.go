@@ -49,7 +49,7 @@ func FuzzZstdZinfoFromStream(f *testing.F) {
 	for _, s := range zstdFuzzSeeds(f) {
 		f.Add(s, uint32(16<<10))
 	}
-	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxWindow(zstdMaxWindowSize))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderMaxWindow(zstdMaxWindowSize), zstd.WithDecoderMaxMemory(64<<20))
 	if err != nil {
 		f.Fatal(err)
 	}

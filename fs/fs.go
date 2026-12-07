@@ -74,6 +74,7 @@ import (
 	"github.com/awslabs/soci-snapshotter/snapshot"
 	"github.com/awslabs/soci-snapshotter/soci"
 	"github.com/awslabs/soci-snapshotter/soci/store"
+	ztoccompression "github.com/awslabs/soci-snapshotter/ztoc/compression"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
@@ -245,6 +246,8 @@ func NewFilesystem(ctx context.Context, root string, cfg config.FSConfig, opts .
 		bgMaxQueueSize              = cfg.BackgroundFetchConfig.MaxQueueSize
 		bgDropPolicy                = cfg.BackgroundFetchConfig.DropPolicy
 	)
+
+	ztoccompression.SetMaxConcurrentZstdDecodes(cfg.MaxConcurrentZstdDecodes)
 
 	metadataStore := fsOpts.metadataStore
 
