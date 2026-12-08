@@ -77,6 +77,11 @@ sudo soci --help
 sudo soci-snapshotter-grpc --help
 ```
 
+If `sudo` reports `command not found` even though the binaries are installed,
+your sudoers `secure_path` may not include `/usr/local/bin`.
+Use `sudo env PATH="$PATH" soci --help`, call the binary by its absolute path
+(`sudo /usr/local/bin/soci --help`), or update `secure_path` with `sudo visudo`.
+
 When changing the zTOC flatbuffer definition, you need to regenerate the generated
 code package with:
 
