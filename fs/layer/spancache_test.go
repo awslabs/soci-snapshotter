@@ -1,5 +1,5 @@
 /*
-   Copyright The containerd Authors.
+   Copyright The Soci Snapshotter Authors.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -22,47 +22,12 @@ import (
 	"testing"
 
 	"github.com/awslabs/soci-snapshotter/config"
+	spanmanager "github.com/awslabs/soci-snapshotter/fs/span-manager"
 )
-
-func TestRemoveStaleSpanCaches(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, spanCacheDirName)
-
-	// Two span caches left behind by a previous process, one of them with
-	// a cache file and a write in progress.
-	stale := filepath.Join(dir, "123456")
-	if err := os.MkdirAll(filepath.Join(stale, "wip"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(stale, "0"), []byte("span"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(stale, "wip", "1-abc"), []byte("partial"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "789"), 0700); err != nil {
-		t.Fatal(err)
-	}
-
-	removeStaleSpanCaches(dir)
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("span cache directory should still exist: %v", err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("expected no span caches left, got %d", len(entries))
-	}
-}
-
-func TestRemoveStaleSpanCachesMissingDir(t *testing.T) {
-	// A root that was never used has no span cache directory; that is fine.
-	removeStaleSpanCaches(filepath.Join(t.TempDir(), spanCacheDirName))
-}
 
 func TestNewResolverRemovesStaleSpanCaches(t *testing.T) {
 	root := t.TempDir()
-	stale := filepath.Join(root, spanCacheDirName, "123456")
+	stale := filepath.Join(root, spanmanager.CacheDirName, "123456")
 	if err := os.MkdirAll(stale, 0700); err != nil {
 		t.Fatal(err)
 	}
