@@ -84,6 +84,11 @@ func TestConfigDefaults(t *testing.T) {
 			actual:   cfg.MaxConcurrency,
 		},
 		{
+			name:     "max concurrent zstd decodes",
+			expected: defaultMaxConcurrentZstdDecodes,
+			actual:   cfg.MaxConcurrentZstdDecodes,
+		},
+		{
 			name:     "prefetch enabled",
 			expected: defaultPrefetchEnable,
 			actual:   cfg.PrefetchConfig.Enable,
@@ -341,6 +346,48 @@ max_queue_size = 50
 				}
 				if actual.BackgroundFetchConfig.MaxQueueSize != 50 {
 					t.Errorf("Expected max_queue_size 50, got %d", actual.BackgroundFetchConfig.MaxQueueSize)
+				}
+			},
+		},
+		{
+			name: "MaxConcurrentZstdDecodesExplicit",
+			config: []byte(`
+max_concurrent_zstd_decodes = 16
+`),
+			assert: func(t *testing.T, actual *Config, err error) {
+				if err != nil {
+					t.Errorf("Expected no error, got %v", err)
+				}
+				if actual.MaxConcurrentZstdDecodes != 16 {
+					t.Errorf("Expected max_concurrent_zstd_decodes 16, got %d", actual.MaxConcurrentZstdDecodes)
+				}
+			},
+		},
+		{
+			name: "MaxConcurrentZstdDecodesZeroDefaultsTo4",
+			config: []byte(`
+max_concurrent_zstd_decodes = 0
+`),
+			assert: func(t *testing.T, actual *Config, err error) {
+				if err != nil {
+					t.Errorf("Expected no error, got %v", err)
+				}
+				if actual.MaxConcurrentZstdDecodes != 4 {
+					t.Errorf("Expected max_concurrent_zstd_decodes 4, got %d", actual.MaxConcurrentZstdDecodes)
+				}
+			},
+		},
+		{
+			name: "MaxConcurrentZstdDecodesNegativeDefaultsTo4",
+			config: []byte(`
+max_concurrent_zstd_decodes = -1
+`),
+			assert: func(t *testing.T, actual *Config, err error) {
+				if err != nil {
+					t.Errorf("Expected no error, got %v", err)
+				}
+				if actual.MaxConcurrentZstdDecodes != 4 {
+					t.Errorf("Expected max_concurrent_zstd_decodes 4, got %d", actual.MaxConcurrentZstdDecodes)
 				}
 			},
 		},

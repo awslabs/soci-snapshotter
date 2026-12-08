@@ -26,6 +26,7 @@ This set of variables must be at the top of your TOML file due to not belonging 
 - `no_prometheus` (bool) — Toggle prometheus metrics. Default: false.
 - `mount_timeout_sec` (int) — Timeout for mount if a layer can't be resolved. Default: 30.
 - `fuse_metrics_emit_wait_duration_sec` (int) — The wait time before the snaphotter emits FUSE operation counts for an image. Default: 60.
+- `max_concurrent_zstd_decodes` (int) — Maximum number of spans of zstd layers that the snapshotter decompresses at the same time, for all layers together. Each decompression of a span that starts inside a zstd frame needs up to about 24 MiB of memory for the decoder, in addition to the buffers for the compressed and decompressed span. FUSE reads and prefetch share this limit, so with a low value, a large prefetch can delay reads. A high value increases memory use. This setting applies to the snapshotter only. `soci create` and `soci convert` always use 4. Values less than 1 use the default. Default: 4.
 
 ## config/config.go
 ### Config
