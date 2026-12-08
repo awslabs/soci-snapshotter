@@ -174,6 +174,7 @@ func NewResolver(root string, cfg config.FSConfig, resolveHandlers map[string]re
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
+	spanmanager.RemoveStaleCaches(filepath.Join(root, spanmanager.CacheDirName))
 
 	var prefetchSem *semaphore.Weighted
 	if cfg.PrefetchConfig.Enable && cfg.PrefetchConfig.MaxConcurrency > 0 {
@@ -286,7 +287,7 @@ func (r *Resolver) Resolve(ctx context.Context, hosts []docker.RegistryHost, ref
 	commonmetrics.IncOperationCount(commonmetrics.ResolveCacheMiss, desc.Digest)
 	log.G(ctx).Debugf("resolving")
 
-	spanCache, err := newCache(filepath.Join(r.rootDir, "spancache"), r.config.FSCacheType, r.config)
+	spanCache, err := newCache(filepath.Join(r.rootDir, spanmanager.CacheDirName), r.config.FSCacheType, r.config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create span manager cache: %w", err)
 	}
