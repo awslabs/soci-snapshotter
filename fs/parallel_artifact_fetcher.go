@@ -216,9 +216,14 @@ func (f *parallelArtifactFetcher) download(ctx context.Context, desc ocispec.Des
 			// If this layer does not support ranged GET, it is very likely
 			// all other layers of this image do not either.
 			var err error
-			doMultipleFetches, err = rs.doInitialFetch(ctx, f.constructRef(desc))
+			var whole io.ReadCloser
+			doMultipleFetches, whole, err = rs.doInitialFetch(ctx, f.constructRef(desc))
 			if err != nil {
 				return fmt.Errorf("error doing initial authorization for layer: %w", err)
+			}
+			if whole != nil {
+				// The server ignored Range and sent the whole layer. Use that reply.
+				return f.writeWholeReply(ctx, file, whole)
 			}
 		}
 	}
@@ -242,6 +247,16 @@ func (f *parallelArtifactFetcher) download(ctx context.Context, desc ocispec.Des
 		}
 	}
 	return f.oneRequestFetchWrite(ctx, desc, file)
+}
+
+// writeWholeReply writes rc, a reply with the whole layer, to file, and closes rc.
+func (f *parallelArtifactFetcher) writeWholeReply(ctx context.Context, file *os.File, rc io.ReadCloser) error {
+	defer rc.Close()
+	if err := f.layerUnpackJob.AcquireDownload(ctx, 1); err != nil {
+		return fmt.Errorf("error acquiring semaphore: %w", err)
+	}
+	defer f.layerUnpackJob.ReleaseDownload(1)
+	return writeToEntireFile(file, rc)
 }
 
 // oneRequestFetchWrite does a normal fetch for the content from the repo and writes it to the given file descriptor

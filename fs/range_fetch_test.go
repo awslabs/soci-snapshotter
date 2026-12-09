@@ -164,39 +164,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-func TestParallelFetchServerIgnoresRange(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	srv := newRangeTestServer(t, serveIgnoringRange(layer))
-	job, cancel := newRangeTestJob(t, desc)
-
-	got, err := fetchRangeTestLayer(t, srv, desc, job, cancel)
-	if err != nil {
-		t.Fatalf("unexpected fetch error: %v", err)
-	}
-	if !bytes.Equal(got, layer) {
-		t.Fatal("the file the downloader wrote does not equal the layer")
-	}
-}
-
-func TestParallelFetchServerAnswers206(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	srv := newRangeTestServer(t, serveRanges(layer))
-	job, cancel := newRangeTestJob(t, desc)
-
-	got, err := fetchRangeTestLayer(t, srv, desc, job, cancel)
-	if err != nil {
-		t.Fatalf("unexpected fetch error: %v", err)
-	}
-	if !bytes.Equal(got, layer) {
-		t.Fatal("the file the downloader wrote does not equal the layer")
-	}
-	for _, r := range srv.requests() {
-		if r.method == http.MethodGet && r.rng == "" {
-			t.Fatal("unexpected GET without a Range header")
-		}
-	}
-}
-
 // closeTrackingTransport records whether the response body was closed.
 type closeTrackingTransport struct {
 	closed atomic.Bool
@@ -218,87 +185,6 @@ func (c *closeTrackingTransport) RoundTrip(req *http.Request) (*http.Response, e
 		resp.Body = rangeCloseTrackingBody{resp.Body, &c.closed}
 	}
 	return resp, err
-}
-
-func TestGetContentWithRangeWrongContentRange(t *testing.T) {
-	srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Range", "bytes 10-19/100")
-		w.Header().Set("Content-Length", "10")
-		w.WriteHeader(http.StatusPartialContent)
-		w.Write(make([]byte, 10))
-	})
-	tr := &closeTrackingTransport{}
-	_, err := GetContentWithRange(context.Background(), srv.URL, tr, 0, 9)
-	if err == nil {
-		t.Fatal("expected an error for a Content-Range that is not the requested range")
-	}
-	for _, want := range []string{"bytes=0-9", "bytes 10-19/100"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q does not name %q", err, want)
-		}
-	}
-	if !tr.closed.Load() {
-		t.Fatal("response body was not closed")
-	}
-}
-
-func TestGetContentWithRangeWrongContentLength(t *testing.T) {
-	srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Range", "bytes 0-9/100")
-		w.Header().Set("Content-Length", "5")
-		w.WriteHeader(http.StatusPartialContent)
-		w.Write(make([]byte, 5))
-	})
-	tr := &closeTrackingTransport{}
-	_, err := GetContentWithRange(context.Background(), srv.URL, tr, 0, 9)
-	if err == nil {
-		t.Fatal("expected an error for a Content-Length that is not the requested length")
-	}
-	for _, want := range []string{"bytes=0-9", "5"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("error %q does not name %q", err, want)
-		}
-	}
-	if !tr.closed.Load() {
-		t.Fatal("response body was not closed")
-	}
-}
-
-func TestParallelFetchWrongContentRangeFailsLayer(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if isProbe(r) || r.Header.Get("Range") != chunkRange(1) {
-			serveRanges(layer)(w, r)
-			return
-		}
-		w.Header().Set("Content-Range", "bytes 0-999/4000")
-		w.Header().Set("Content-Length", strconv.Itoa(rangeTestChunkSize))
-		w.WriteHeader(http.StatusPartialContent)
-		w.Write(layer[:rangeTestChunkSize])
-	})
-	job, cancel := newRangeTestJob(t, desc)
-
-	_, err := fetchRangeTestLayer(t, srv, desc, job, cancel)
-	if err == nil {
-		t.Fatal("expected the layer download to fail")
-	}
-	if !strings.Contains(err.Error(), chunkRange(1)) {
-		t.Fatalf("error %q does not name the requested range", err)
-	}
-	for _, r := range srv.requests() {
-		if r.method == http.MethodGet && r.rng == "" {
-			t.Fatal("the downloader fell back to a plain GET")
-		}
-	}
-	n := 0
-	for _, r := range srv.requests() {
-		if r.rng == chunkRange(1) {
-			n++
-		}
-	}
-	if n != 1 {
-		t.Fatalf("expected the bad chunk to be requested once, got %d requests", n)
-	}
 }
 
 func TestParallelFetchChunk200CancelsInFlightChunks(t *testing.T) {
@@ -403,32 +289,6 @@ func TestParallelFetchChunk200DiscardsPartialFile(t *testing.T) {
 	}
 }
 
-func TestParallelFetchProbe200UsesOnePlainGET(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	// The server advertises ranges and still ignores them.
-	srv := newRangeTestServer(t, serveIgnoringRange(layer))
-	job, cancel := newRangeTestJob(t, desc)
-
-	if _, err := fetchRangeTestLayer(t, srv, desc, job, cancel); err != nil {
-		t.Fatalf("unexpected fetch error: %v", err)
-	}
-	var probes, plain, other int
-	for _, r := range srv.requests() {
-		switch {
-		case r.method != http.MethodGet:
-		case r.rng == "bytes=0-1":
-			probes++
-		case r.rng == "":
-			plain++
-		default:
-			other++
-		}
-	}
-	if probes != 1 || plain != 1 || other != 0 {
-		t.Fatalf("expected 1 probe, 1 plain GET and no other ranged GET, got %d, %d and %d: %v", probes, plain, other, srv.requests())
-	}
-}
-
 func TestParseContentRange(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -442,6 +302,7 @@ func TestParseContentRange(t *testing.T) {
 		{"upper-case unit", "Bytes 0-9/100", 0, 9, true},
 		{"total is not a number", "bytes 0-9/abc", 0, 0, false},
 		{"total equals last", "bytes 0-9/9", 0, 0, false},
+		{"total of zero", "bytes 0-0/0", 0, 0, false},
 		{"trailing space", "bytes 0-9/100 ", 0, 0, false},
 		{"plus sign", "bytes +0-9/100", 0, 0, false},
 		{"first after last", "bytes 9-0/100", 0, 0, false},
@@ -470,29 +331,6 @@ func TestCheckRangeResponseTruncatesContentRange(t *testing.T) {
 	}
 	if len(err.Error()) > 300 {
 		t.Fatalf("the error repeats %d bytes of the server's header", len(err.Error()))
-	}
-}
-
-func TestParallelFetch206WithoutContentRangeFailsLayer(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if isProbe(r) {
-			serveRanges(layer)(w, r)
-			return
-		}
-		w.Header().Set("Content-Length", strconv.Itoa(rangeTestChunkSize))
-		w.WriteHeader(http.StatusPartialContent)
-		w.Write(layer[:rangeTestChunkSize])
-	})
-	job, cancel := newRangeTestJob(t, desc)
-
-	if _, err := fetchRangeTestLayer(t, srv, desc, job, cancel); err == nil {
-		t.Fatal("expected the layer download to fail")
-	}
-	for _, r := range srv.requests() {
-		if r.method == http.MethodGet && r.rng == "" {
-			t.Fatal("the downloader fell back to a plain GET")
-		}
 	}
 }
 
@@ -525,59 +363,233 @@ func newLimitedRangeTestJob(t *testing.T, desc ocispec.Descriptor) (*layerUnpack
 	return job, cancel
 }
 
-func TestParallelFetchChunk200WithLimitedConcurrency(t *testing.T) {
-	layer, desc := newRangeTestLayer(t)
-	srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if isProbe(r) {
-			serveRanges(layer)(w, r)
-			return
-		}
-		serveIgnoringRange(layer)(w, r)
-	})
-	job, cancel := newLimitedRangeTestJob(t, desc)
-
-	got, err := fetchRangeTestLayer(t, srv, desc, job, cancel)
-	if err != nil {
-		t.Fatalf("unexpected fetch error: %v", err)
-	}
-	if !bytes.Equal(got, layer) {
-		t.Fatal("the file the downloader wrote does not equal the layer")
-	}
-	plain := 0
-	for _, r := range srv.requests() {
+// plainGETs counts the GET requests without a Range header.
+func plainGETs(reqs []recordedRequest) int {
+	n := 0
+	for _, r := range reqs {
 		if r.method == http.MethodGet && r.rng == "" {
-			plain++
+			n++
 		}
 	}
-	if plain != 1 {
-		t.Fatalf("expected one plain GET, got %d", plain)
+	return n
+}
+
+// answerChunk returns a handler that answers the probe and every chunk except chunk i
+// with a correct 206, and chunk i with answer.
+func answerChunk(layer []byte, i int, answer http.HandlerFunc) func([]byte) http.HandlerFunc {
+	return func([]byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if isProbe(r) || r.Header.Get("Range") != chunkRange(i) {
+				serveRanges(layer)(w, r)
+				return
+			}
+			answer(w, r)
+		}
 	}
 }
 
-func TestParallelFetchLayerSizeNotMultipleOfChunkSize(t *testing.T) {
-	for _, name := range []string{"ranges", "ignores ranges"} {
-		t.Run(name, func(t *testing.T) {
-			layer := testutil.NewTestRand(t).RandomByteData(3*rangeTestChunkSize + 500)
-			desc := ocispec.Descriptor{Digest: digest.FromBytes(layer), Size: int64(len(layer))}
-			h := serveRanges(layer)
-			if name == "ignores ranges" {
-				h = func(w http.ResponseWriter, r *http.Request) {
-					if isProbe(r) {
-						serveRanges(layer)(w, r)
-						return
-					}
-					serveIgnoringRange(layer)(w, r)
-				}
+// TestParallelFetch downloads a layer from servers that answer the requests in
+// different ways, and checks the result and the requests the downloader sent.
+func TestParallelFetch(t *testing.T) {
+	type testCase struct {
+		name string
+		// size is the layer size. 0 means rangeTestLayerSize.
+		size int
+		// limited allows at most two chunk downloads at a time.
+		limited bool
+		// handler returns the server's handler for the layer.
+		handler func(layer []byte) http.HandlerFunc
+		// wantErr is part of the error the download must fail with. Empty means
+		// the download must succeed and write the layer.
+		wantErr       string
+		wantPlainGETs int
+		// check makes further checks of the requests.
+		check func(t *testing.T, reqs []recordedRequest)
+	}
+	chunkAnswers200 := func(layer []byte) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if isProbe(r) {
+				serveRanges(layer)(w, r)
+				return
 			}
-			srv := newRangeTestServer(t, h)
-			job, cancel := newRangeTestJob(t, desc)
+			serveIgnoringRange(layer)(w, r)
+		}
+	}
+	tests := []testCase{
+		{
+			name:    "server answers 206",
+			handler: serveRanges,
+			check: func(t *testing.T, reqs []recordedRequest) {
+				if n := len(reqs); n != 1+rangeTestNumChunks {
+					t.Errorf("expected the probe and %d chunk requests, got %d requests: %v", rangeTestNumChunks, n, reqs)
+				}
+			},
+		},
+		{
+			// The server advertises ranges and still ignores them. The reply to the
+			// probe is the whole layer, and the downloader writes it.
+			name:    "server ignores Range",
+			handler: serveIgnoringRange,
+			check: func(t *testing.T, reqs []recordedRequest) {
+				if len(reqs) != 1 || !strings.HasPrefix(reqs[0].rng, "bytes=0-1") {
+					t.Errorf("expected only the probe, got %v", reqs)
+				}
+			},
+		},
+		{
+			// The probe gets a 206, and the chunk requests get a 200.
+			name:          "chunks answered with 200",
+			handler:       chunkAnswers200,
+			wantPlainGETs: 1,
+		},
+		{
+			name:          "chunks answered with 200, limited concurrency",
+			limited:       true,
+			handler:       chunkAnswers200,
+			wantPlainGETs: 1,
+		},
+		{
+			name:    "layer size not a multiple of the chunk size",
+			size:    3*rangeTestChunkSize + 500,
+			handler: serveRanges,
+		},
+		{
+			name:          "layer size not a multiple of the chunk size, chunks answered with 200",
+			size:          3*rangeTestChunkSize + 500,
+			handler:       chunkAnswers200,
+			wantPlainGETs: 1,
+		},
+	}
+	// Cases whose handler needs the layer to build the wrong reply.
+	wrongReplies := []struct {
+		name    string
+		wantErr string
+		answer  func(layer []byte) http.HandlerFunc
+		check   func(t *testing.T, reqs []recordedRequest)
+	}{
+		{
+			name:    "chunk answered with the wrong Content-Range",
+			wantErr: chunkRange(1),
+			answer: func(layer []byte) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Range", "bytes 0-999/4000")
+					w.Header().Set("Content-Length", strconv.Itoa(rangeTestChunkSize))
+					w.WriteHeader(http.StatusPartialContent)
+					w.Write(layer[:rangeTestChunkSize])
+				}
+			},
+			check: func(t *testing.T, reqs []recordedRequest) {
+				n := 0
+				for _, r := range reqs {
+					if r.rng == chunkRange(1) {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("expected the bad chunk to be requested once, got %d requests", n)
+				}
+			},
+		},
+		{
+			name:    "chunk answered with a 206 without Content-Range",
+			wantErr: "Content-Range",
+			answer: func(layer []byte) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Length", strconv.Itoa(rangeTestChunkSize))
+					w.WriteHeader(http.StatusPartialContent)
+					w.Write(layer[:rangeTestChunkSize])
+				}
+			},
+		},
+	}
+	for _, wr := range wrongReplies {
+		wr := wr
+		tests = append(tests, testCase{
+			name:    wr.name,
+			wantErr: wr.wantErr,
+			check:   wr.check,
+			handler: func(layer []byte) http.HandlerFunc {
+				return answerChunk(layer, 1, wr.answer(layer))(layer)
+			},
+		})
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			size := tc.size
+			if size == 0 {
+				size = rangeTestLayerSize
+			}
+			layer := testutil.NewTestRand(t).RandomByteData(int64(size))
+			desc := ocispec.Descriptor{Digest: digest.FromBytes(layer), Size: int64(len(layer))}
+			srv := newRangeTestServer(t, tc.handler(layer))
+			var job *layerUnpackJob
+			var cancel context.CancelCauseFunc
+			if tc.limited {
+				job, cancel = newLimitedRangeTestJob(t, desc)
+			} else {
+				job, cancel = newRangeTestJob(t, desc)
+			}
 
 			got, err := fetchRangeTestLayer(t, srv, desc, job, cancel)
-			if err != nil {
-				t.Fatalf("unexpected fetch error: %v", err)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected an error that contains %q, got %v", tc.wantErr, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected fetch error: %v", err)
+				}
+				if !bytes.Equal(got, layer) {
+					t.Fatal("the file the downloader wrote does not equal the layer")
+				}
 			}
-			if !bytes.Equal(got, layer) {
-				t.Fatal("the file the downloader wrote does not equal the layer")
+			reqs := srv.requests()
+			if n := plainGETs(reqs); n != tc.wantPlainGETs {
+				t.Errorf("expected %d plain GETs, got %d: %v", tc.wantPlainGETs, n, reqs)
+			}
+			if tc.check != nil {
+				tc.check(t, reqs)
+			}
+		})
+	}
+}
+
+// TestGetContentWithRangeRejectsMismatched206 answers a ranged GET with a 206 that
+// does not match the request. The reply must be rejected with an error that names
+// the requested range and what the server sent, and its body must be closed.
+func TestGetContentWithRangeRejectsMismatched206(t *testing.T) {
+	tests := []struct {
+		name          string
+		contentRange  string
+		contentLength int
+		wantInError   []string
+	}{
+		{"wrong Content-Range", "bytes 10-19/100", 10, []string{"bytes=0-9", "bytes 10-19/100"}},
+		{"wrong Content-Length", "bytes 0-9/100", 5, []string{"bytes=0-9", "5"}},
+		{"Content-Length of zero", "bytes 0-9/100", 0, []string{"bytes=0-9", "Content-Length 0"}},
+		{"total size of zero", "bytes 0-9/0", 10, []string{"bytes=0-9", "bytes 0-9/0"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newRangeTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", tc.contentRange)
+				w.Header().Set("Content-Length", strconv.Itoa(tc.contentLength))
+				w.WriteHeader(http.StatusPartialContent)
+				w.Write(make([]byte, tc.contentLength))
+			})
+			tr := &closeTrackingTransport{}
+			_, err := GetContentWithRange(context.Background(), srv.URL, tr, 0, 9)
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			for _, want := range tc.wantInError {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not name %q", err, want)
+				}
+			}
+			if !tr.closed.Load() {
+				t.Error("response body was not closed")
 			}
 		})
 	}

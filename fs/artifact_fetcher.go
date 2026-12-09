@@ -169,12 +169,12 @@ func GetContentWithRange(ctx context.Context, realURL string, rt http.RoundTripp
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
 		if err := checkRangeResponse(resp, lower, upper); err != nil {
-			resp.Body.Close()
+			socihttp.Drain(resp.Body)
 			return nil, fmt.Errorf("error getting range %s: %w", r, err)
 		}
 		return resp, nil
 	case http.StatusOK:
-		resp.Body.Close()
+		socihttp.Drain(resp.Body)
 		return nil, fmt.Errorf("error getting range %s: status %d: %w", r, resp.StatusCode, errRangeNotSupported)
 	default:
 		socihttp.Drain(resp.Body)
@@ -198,8 +198,10 @@ func checkRangeResponse(resp *http.Response, lower, upper int64) error {
 }
 
 // parseContentRange parses the first and last byte of a Content-Range header
-// of the form "bytes first-last/size", where size can be "*". When size is a
-// number it must be greater than last. The unit is not case-sensitive.
+// of the form "bytes first-last/size". first and last are the positions of the
+// first and the last byte of the range, inclusive. size can be "*". When size is
+// a number it must be greater than last, so a size of 0 is rejected. The unit is
+// not case-sensitive.
 func parseContentRange(h string) (first, last int64, ok bool) {
 	unit, rest, found := strings.Cut(h, " ")
 	if !found || !strings.EqualFold(unit, "bytes") {
@@ -283,36 +285,53 @@ func cleanFetchErrors(err error) error {
 	}
 }
 
-// doInitialFetch makes a dummy call to the specified content, allowing the authClient
-// to make a single request to pre-populate fields for future requests for the same content.
+// doInitialFetch makes a first request for the specified content, allowing the authClient
+// to pre-populate fields for future requests for the same content, and reports whether the
+// content can be downloaded with ranged GETs.
 // This is only called in the ParallelPull path as sparse index cases will only ever call each layer sequentially.
-func (r *orasBlobStore) doInitialFetch(ctx context.Context, reference string) (bool, error) {
+//
+// The request asks for the first two bytes. A 200 means the server ignored the Range header,
+// whether or not it advertises Accept-Ranges, and its body is the whole content. doInitialFetch
+// then returns that body, so that the caller can write it instead of downloading the content
+// again. The caller must close it. If the ranged request gets any other status, doInitialFetch
+// retries once without the Range header, as some registries require.
+func (r *orasBlobStore) doInitialFetch(ctx context.Context, reference string) (bool, io.ReadCloser, error) {
 	ref, err := registry.ParseReference(reference)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 
 	tr := &clientWrapper{r.Client}
 	url := sociremote.CraftBlobURL(reference, ref, r.PlainHTTP)
-	resp, err := sociremote.GetHeaderWithGet(ctx, url, tr)
-	if err != nil {
-		return false, fmt.Errorf("error getting header info: %w", err)
-
+	var statusCodes [2]int
+	for i, rangeHeader := range []string{"bytes=0-1", ""} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return false, nil, err
+		}
+		if rangeHeader != "" {
+			req.Header.Set(socihttp.HeaderRange, rangeHeader)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			return false, nil, fmt.Errorf("error getting header info: %w", err)
+		}
+		statusCodes[i] = resp.StatusCode
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			socihttp.Drain(resp.Body)
+			// Check if upstream allows for ranged GET requests
+			return resp.Header.Get("Accept-Ranges") == "bytes", nil, nil
+		case http.StatusOK:
+			log.G(ctx).WithField("reference", reference).WithField("status", resp.StatusCode).
+				Warn("registry did not answer the first ranged request with a 206, downloading the layer without ranges")
+			return false, resp.Body, nil
+		default:
+			socihttp.Drain(resp.Body)
+		}
 	}
-	socihttp.Drain(resp.Body)
-
-	// A 200 means the server ignored the Range header of this first request,
-	// whether or not it advertises Accept-Ranges. Only a 206 shows that ranges work.
-	if resp.StatusCode != http.StatusPartialContent {
-		log.G(ctx).WithField("reference", reference).WithField("status", resp.StatusCode).
-			Warn("registry did not answer the first ranged request with a 206, downloading the layer without ranges")
-		return false, nil
-	}
-	// Check if upstream allows for ranged GET requests
-	if rangeUnit := resp.Header.Get("Accept-Ranges"); rangeUnit == "bytes" {
-		return true, nil
-	}
-	return false, nil
+	return false, nil, fmt.Errorf("error getting header info: failed to get header via GET with code (range GET=%v, GET=%v)",
+		statusCodes[0], statusCodes[1])
 }
 
 // hasBlob reports whether the registry has the blob. It is used to probe
