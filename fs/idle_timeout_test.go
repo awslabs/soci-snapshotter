@@ -142,39 +142,45 @@ func newIdleTestLayer(t *testing.T) ([]byte, ocispec.Descriptor) {
 	return layer, ocispec.Descriptor{Digest: digest.FromBytes(layer), Size: int64(len(layer))}
 }
 
-// TestChunkReplyWithoutBytesFailsTheDownload stops sending bytes partway through the reply
-// to one chunk request. The download must fail with errIdleTimeout instead of waiting.
-func TestChunkReplyWithoutBytesFailsTheDownload(t *testing.T) {
+// TestChunkReplyWithoutBytesResumes stops sending bytes partway through the reply to one
+// chunk request. The read must time out, and the downloader must request the missing bytes.
+func TestChunkReplyWithoutBytesResumes(t *testing.T) {
 	layer, desc := newIdleTestLayer(t)
 	srv := serverThatStops(t, layer, func(r *http.Request) bool {
 		return r.Header.Get("Range") == "bytes=1000-1999"
 	})
 
 	start := time.Now()
-	_, err := fetchIdleTestLayer(t, srv, desc, idleTestChunkSize)
-	if !errors.Is(err, errIdleTimeout) {
-		t.Fatalf("expected %v, got %v", errIdleTimeout, err)
+	got, err := fetchIdleTestLayer(t, srv, desc, idleTestChunkSize)
+	if err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if !bytes.Equal(got, layer) {
+		t.Fatal("downloaded layer differs from the layer")
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("the download took %s to fail", elapsed)
+		t.Fatalf("the download took %s", elapsed)
 	}
 }
 
-// TestSingleReplyWithoutBytesFailsTheDownload stops sending bytes partway through the reply
-// for a layer that is downloaded in one request.
-func TestSingleReplyWithoutBytesFailsTheDownload(t *testing.T) {
+// TestSingleReplyWithoutBytesResumes stops sending bytes partway through the reply for a
+// layer that is downloaded in one request.
+func TestSingleReplyWithoutBytesResumes(t *testing.T) {
 	layer, desc := newIdleTestLayer(t)
 	srv := serverThatStops(t, layer, func(r *http.Request) bool {
 		return r.Header.Get("Range") == ""
 	})
 
 	start := time.Now()
-	_, err := fetchIdleTestLayer(t, srv, desc, 0) // 0 downloads the layer in one request
-	if !errors.Is(err, errIdleTimeout) {
-		t.Fatalf("expected %v, got %v", errIdleTimeout, err)
+	got, err := fetchIdleTestLayer(t, srv, desc, 0) // 0 downloads the layer in one request
+	if err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	if !bytes.Equal(got, layer) {
+		t.Fatal("downloaded layer differs from the layer")
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("the download took %s to fail", elapsed)
+		t.Fatalf("the download took %s", elapsed)
 	}
 }
 
