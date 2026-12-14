@@ -17,11 +17,16 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
 	"github.com/awslabs/soci-snapshotter/config"
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/plugins/content/local"
+	"github.com/containerd/errdefs"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content/memory"
@@ -203,5 +208,83 @@ func TestStoreLabelGCRefContent(t *testing.T) {
 	}
 	if store.Labels[0][2] != testDigest.String() {
 		t.Fatalf("label references wrong digest, expected \"%s\", got \"%s\"", testDigest.String(), store.Labels[0][2])
+	}
+}
+
+// failingReader returns data and then fails, like a layer download that is cut off.
+type failingReader struct {
+	data []byte
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, errors.New("connection reset by peer")
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func newTestLayer() ([]byte, ocispec.Descriptor) {
+	layer := bytes.Repeat([]byte("soci layer data "), 4096)
+	return layer, ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageLayerGzip,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+}
+
+func TestPushToContentStoreReplacesLeftoverIngest(t *testing.T) {
+	ctx := context.Background()
+	cs, err := local.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to create content store: %v", err)
+	}
+	layer, desc := newTestLayer()
+
+	// Leave a partial ingest behind under the ref Push uses, like a pull that failed part way.
+	w, err := content.OpenWriter(ctx, cs, content.WithRef(desc.Digest.String()))
+	if err != nil {
+		t.Fatalf("failed to open writer: %v", err)
+	}
+	if _, err := w.Write(layer[:len(layer)/3]); err != nil {
+		t.Fatalf("failed to write partial ingest: %v", err)
+	}
+	w.Close()
+
+	if err := pushToContentStore(ctx, cs, desc, bytes.NewReader(layer)); err != nil {
+		t.Fatalf("push after a leftover ingest failed: %v", err)
+	}
+	got, err := content.ReadBlob(ctx, cs, desc)
+	if err != nil {
+		t.Fatalf("failed to read pushed content: %v", err)
+	}
+	if !bytes.Equal(got, layer) {
+		t.Fatalf("pushed content does not match the layer: got %d bytes, want %d", len(got), len(layer))
+	}
+}
+
+func TestPushToContentStoreAbortsIngestOnFailure(t *testing.T) {
+	ctx := context.Background()
+	cs, err := local.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to create content store: %v", err)
+	}
+	layer, desc := newTestLayer()
+
+	err = pushToContentStore(ctx, cs, desc, &failingReader{data: layer[:len(layer)/2]})
+	if err == nil {
+		t.Fatal("expected push of a cut off layer to fail")
+	}
+	if _, err := cs.Status(ctx, desc.Digest.String()); !errdefs.IsNotFound(err) {
+		t.Fatalf("expected no ingest after a failed push, got status error %v", err)
+	}
+
+	// The next attempt starts from a clean ingest and commits the layer.
+	if err := pushToContentStore(ctx, cs, desc, bytes.NewReader(layer)); err != nil {
+		t.Fatalf("retry after a failed push failed: %v", err)
+	}
+	if _, err := cs.Info(ctx, desc.Digest); err != nil {
+		t.Fatalf("layer not committed after retry: %v", err)
 	}
 }
