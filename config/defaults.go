@@ -91,6 +91,10 @@ const (
 	// defaultMaxConcurrency is the maximum number of layers allowed to be pulled at once
 	defaultMaxConcurrency = 100
 
+	// defaultMaxConcurrentZstdDecodes is the default number of spans of zstd
+	// layers that can be decompressed at the same time.
+	defaultMaxConcurrentZstdDecodes = 4
+
 	// defaultPrefetchEnable is the default value for whether prefetch is enabled.
 	defaultPrefetchEnable = false
 

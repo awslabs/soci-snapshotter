@@ -6,6 +6,7 @@ disable_verification = false
 max_concurrency = 100
 mount_timeout_sec = 30
 fuse_metrics_emit_wait_duration_sec = 60
+max_concurrent_zstd_decodes = 4
 metrics_address = ''
 metrics_network = 'tcp'
 no_prometheus = false
