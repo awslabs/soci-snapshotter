@@ -23,6 +23,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/awslabs/soci-snapshotter/soci/store"
@@ -41,7 +43,24 @@ type parallelArtifactFetcher struct {
 	// fallbacks are tried in order if downloading from remoteStore fails,
 	// e.g. the image registry after a mirror.
 	fallbacks []*orasBlobStore
+	// idleReadTimeout is how long a download waits for more bytes of a reply
+	// before it fails.
+	idleReadTimeout time.Duration
+	// resumeWait waits before a resume request that follows a reply that delivered no bytes.
+	// It is waitBeforeResume, except in tests.
+	resumeWait func(ctx context.Context, attempt int) error
 }
+
+// defaultIdleReadTimeout is the idleReadTimeout of a new parallelArtifactFetcher.
+const defaultIdleReadTimeout = 30 * time.Second
+
+// errIdleTimeout is the error of a download whose reply sent no bytes for idleReadTimeout.
+var errIdleTimeout = errors.New("timed out waiting for the registry to send more bytes")
+
+// maxRepliesWithoutBytes is how many replies in a row can deliver no bytes and still be
+// followed by a resume request. The next such reply fails the download of the chunk, or of
+// the layer downloaded in one request. containerd's fetcher has the same limit.
+const maxRepliesWithoutBytes = 3
 
 // Constructs a new artifact fetcher
 // Takes in the image reference, the local store and the resolver
@@ -61,6 +80,8 @@ func newParallelArtifactFetcher(
 		layerUnpackJob:  layerUnpackJob,
 		chunkSize:       chunkSize,
 		verifier:        verifier,
+		idleReadTimeout: defaultIdleReadTimeout,
+		resumeWait:      waitBeforeResume,
 	}, nil
 }
 
@@ -216,16 +237,47 @@ func (f *parallelArtifactFetcher) download(ctx context.Context, desc ocispec.Des
 			// If this layer does not support ranged GET, it is very likely
 			// all other layers of this image do not either.
 			var err error
-			doMultipleFetches, err = rs.doInitialFetch(ctx, f.constructRef(desc))
+			var whole io.ReadCloser
+			doMultipleFetches, whole, err = rs.doInitialFetch(ctx, f.constructRef(desc))
 			if err != nil {
 				return fmt.Errorf("error doing initial authorization for layer: %w", err)
+			}
+			if whole != nil {
+				// The server ignored Range and sent the whole layer. Use that reply.
+				return f.writeWholeReply(ctx, file, whole)
 			}
 		}
 	}
 	if doMultipleFetches {
-		return f.multiRequestFetchWrite(ctx, desc, file, numLoops)
+		err := f.multiRequestFetchWrite(ctx, desc, file, numLoops)
+		if !errors.Is(err, errRangeNotSupported) {
+			return err
+		}
+		// A server that ignores Range answers with the whole layer. All chunk
+		// requests of this layer are done by now. Drop what they wrote and
+		// download the layer with one plain GET. This applies to this layer only.
+		log.G(ctx).WithField("digest", desc.Digest).Warn("server does not support ranged GET requests, downloading the layer with a single request")
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("error rewinding temp ingest file: %w", err)
+		}
+		if err := file.Truncate(0); err != nil {
+			return fmt.Errorf("error truncating temp ingest file: %w", err)
+		}
+		if err := file.Truncate(desc.Size); err != nil {
+			return fmt.Errorf("error truncating temp ingest file: %w", err)
+		}
 	}
 	return f.oneRequestFetchWrite(ctx, desc, file)
+}
+
+// writeWholeReply writes rc, a reply with the whole layer, to file, and closes rc.
+func (f *parallelArtifactFetcher) writeWholeReply(ctx context.Context, file *os.File, rc io.ReadCloser) error {
+	defer rc.Close()
+	if err := f.layerUnpackJob.AcquireDownload(ctx, 1); err != nil {
+		return fmt.Errorf("error acquiring semaphore: %w", err)
+	}
+	defer f.layerUnpackJob.ReleaseDownload(1)
+	return writeToEntireFile(file, rc)
 }
 
 // oneRequestFetchWrite does a normal fetch for the content from the repo and writes it to the given file descriptor
@@ -236,11 +288,22 @@ func (f *parallelArtifactFetcher) oneRequestFetchWrite(ctx context.Context, desc
 	}
 	defer f.layerUnpackJob.ReleaseDownload(1)
 
-	rc, err := f.remoteStore.Fetch(ctx, desc)
+	rc, err := f.fetchWithIdleTimeout(ctx, func(ctx context.Context) (io.ReadCloser, error) {
+		return f.remoteStore.Fetch(ctx, desc)
+	})
 	if err != nil {
 		return fmt.Errorf("error fetching from remote: %w", err)
 	}
-	return writeToEntireFile(file, rc)
+	blobStore, ok := f.remoteStore.(*orasBlobStore)
+	if !ok || desc.Size <= 0 {
+		return writeToEntireFile(file, rc)
+	}
+	reference := f.constructRef(desc)
+	return f.writeRangeWithResume(ctx, desc, file, rc, 0, desc.Size-1, func(ctx context.Context, from, to int64) (io.ReadCloser, error) {
+		return f.fetchWithIdleTimeout(ctx, func(ctx context.Context) (io.ReadCloser, error) {
+			return blobStore.FetchRange(ctx, reference, from, to)
+		})
+	})
 }
 
 // multiRequestFetchWrite will make parallel calls to the upstream repo for chunks of the file and buffer it from the given file descriptor.
@@ -254,17 +317,25 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 		return errors.New("did not pass orasBlobStore type to parallel fetcher")
 	}
 
+	var acquireErr error
 	for i := range numLoops {
-		err := f.layerUnpackJob.AcquireDownload(ctx, 1)
+		// Stop starting chunk requests once one has failed. egCtx is done then.
+		err := f.layerUnpackJob.AcquireDownload(egCtx, 1)
 		if err != nil {
-			return fmt.Errorf("error acquiring semaphore: %w", err)
+			acquireErr = fmt.Errorf("error acquiring semaphore: %w", err)
+			break
 		}
 
 		eg.Go(func() error {
 			defer f.layerUnpackJob.ReleaseDownload(1)
 
 			lower, upper := f.getRange(i, desc.Size)
-			rc, err := blobStore.FetchRange(egCtx, reference, lower, upper)
+			fetchRange := func(ctx context.Context, from, to int64) (io.ReadCloser, error) {
+				return f.fetchWithIdleTimeout(ctx, func(ctx context.Context) (io.ReadCloser, error) {
+					return blobStore.FetchRange(ctx, reference, from, to)
+				})
+			}
+			rc, err := fetchRange(egCtx, lower, upper)
 			if err != nil {
 				return err
 			}
@@ -273,9 +344,7 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 			defer close(errCh)
 
 			copyFunc := func() <-chan error {
-				defer rc.Close()
-
-				errCh <- writeToFileRange(file, rc, lower, upper)
+				errCh <- f.writeRangeWithResume(egCtx, desc, file, rc, lower, upper, fetchRange)
 				return errCh
 			}
 
@@ -300,6 +369,10 @@ func (f *parallelArtifactFetcher) multiRequestFetchWrite(ctx context.Context, de
 		err = ctx.Err()
 	case err = <-errCh:
 	}
+	// A chunk failure is the cause of a failed acquire, so it takes precedence.
+	if err == nil {
+		err = acquireErr
+	}
 	return err
 }
 
@@ -322,17 +395,163 @@ func writeToEntireFile(file *os.File, rc io.ReadCloser) error {
 	return nil
 }
 
-func writeToFileRange(file *os.File, rsc io.ReadCloser, lower, upper int64) error {
+// writeToFileRange writes bytes [lower, upper] of the layer from rsc to the same offsets of
+// file, and returns the number of bytes it wrote.
+func writeToFileRange(file *os.File, rsc io.Reader, lower, upper int64) (int64, error) {
 	w := io.NewOffsetWriter(file, lower)
 
 	readSize := upper - lower + 1
 	// Reading any more or less will result in an incorrect file being created,
 	// so use io.CopyN to guarantee we read exactly lower - upper + 1 bytes.
-	_, err := io.CopyN(w, rsc, readSize)
-	io.Copy(io.Discard, rsc) // Drain remaining data
+	n, err := io.CopyN(w, rsc, readSize)
 	if err != nil {
-		return fmt.Errorf("failed to write to temp file %s at offset %d: %w", file.Name(), lower, err)
+		return n, fmt.Errorf("failed to write to temp file %s at offset %d: %w", file.Name(), lower+n, err)
 	}
+	io.Copy(io.Discard, rsc) // Drain remaining data
 
-	return nil
+	return n, nil
+}
+
+// fetchRangeFunc requests bytes [lower, upper] of a layer.
+type fetchRangeFunc func(ctx context.Context, lower, upper int64) (io.ReadCloser, error)
+
+// writeRangeWithResume writes bytes [lower, upper] of the layer from rc to the same offsets
+// of file, and closes rc. When reading rc fails because the reply ends early or the
+// connection is reset, writeRangeWithResume requests the bytes that are still missing with
+// fetchRange and writes the reply where the first reply stopped. A resume request after a
+// reply that delivered bytes is sent at once, and one after a reply that delivered no bytes is
+// sent after resumeWait. The download fails when more than maxRepliesWithoutBytes replies in
+// a row deliver no bytes.
+func (f *parallelArtifactFetcher) writeRangeWithResume(ctx context.Context, desc ocispec.Descriptor, file *os.File, rc io.ReadCloser,
+	lower, upper int64, fetchRange fetchRangeFunc) error {
+	next := lower
+	withoutBytes := 0
+	for {
+		n, err := writeToFileRange(file, rc, next, upper)
+		rc.Close()
+		if err == nil {
+			return nil
+		}
+		next += n
+		if !isResumable(err) || ctx.Err() != nil {
+			return err
+		}
+		if n > 0 {
+			withoutBytes = 0
+		} else {
+			withoutBytes++
+		}
+		if withoutBytes > maxRepliesWithoutBytes {
+			return fmt.Errorf("%w (after %d replies in a row that delivered no bytes)", err, withoutBytes)
+		}
+		log.G(ctx).WithError(err).WithFields(log.Fields{"digest": desc.Digest, "offset": next}).
+			Warn("reading layer data failed, requesting the missing bytes")
+		if withoutBytes > 0 {
+			if err := f.resumeWait(ctx, withoutBytes); err != nil {
+				return err
+			}
+		}
+		var fetchErr error
+		rc, fetchErr = fetchRange(ctx, next, upper)
+		if fetchErr != nil {
+			return fmt.Errorf("error requesting bytes %d-%d after %w: %w", next, upper, err, fetchErr)
+		}
+	}
+}
+
+// isResumable reports whether a failed write of a reply to the temp file can go on with a new
+// request for the missing bytes. That is when the reply ended early, with or without an
+// error, when the connection was reset, or when the reply sent no bytes for idleReadTimeout.
+// io.CopyN returns io.EOF when the reply ends early without an error.
+func isResumable(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, errIdleTimeout)
+}
+
+// waitBeforeResume waits before a resume request that follows attempt replies in a row that
+// delivered no bytes.
+func waitBeforeResume(ctx context.Context, attempt int) error {
+	return waitContext(ctx, resumeBackoff(attempt))
+}
+
+// resumeBackoff returns the wait after attempt replies in a row that delivered no bytes, which
+// is 1s, 2s and 4s for attempts 1 to maxRepliesWithoutBytes.
+func resumeBackoff(attempt int) time.Duration {
+	return time.Second << (attempt - 1)
+}
+
+// waitContext waits for d, or until ctx is done.
+func waitContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// idleTimeoutReader fails a read of a reply that gets no bytes for idle. The client that
+// parallel pull downloads layers with has no request timeout, so without it a reply that
+// stops sending bytes blocks the download until the pull is cancelled.
+type idleTimeoutReader struct {
+	io.ReadCloser
+	// cancel cancels the request of the reply, which makes the blocked read return.
+	cancel context.CancelFunc
+	idle   time.Duration
+	fired  atomic.Bool
+	// afterFunc is time.AfterFunc, except in tests.
+	afterFunc func(time.Duration, func()) stopper
+}
+
+// stopper is the part of *time.Timer that idleTimeoutReader uses.
+type stopper interface {
+	Stop() bool
+}
+
+// fetchWithIdleTimeout sends a request with fetch, under a context of its own, and returns the
+// body wrapped in an idleTimeoutReader. Closing the body cancels the request.
+func (f *parallelArtifactFetcher) fetchWithIdleTimeout(ctx context.Context, fetch func(context.Context) (io.ReadCloser, error)) (io.ReadCloser, error) {
+	reqCtx, cancel := context.WithCancel(ctx)
+	body, err := fetch(reqCtx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return &cancelOnClose{idleTimeoutReader: newIdleTimeoutReader(body, cancel, f.idleReadTimeout), cancel: cancel}, nil
+}
+
+// cancelOnClose cancels the request of a reply when the reply is closed.
+type cancelOnClose struct {
+	*idleTimeoutReader
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnClose) Close() error {
+	err := c.idleTimeoutReader.Close()
+	c.cancel()
+	return err
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, cancel context.CancelFunc, idle time.Duration) *idleTimeoutReader {
+	return &idleTimeoutReader{
+		ReadCloser: rc,
+		cancel:     cancel,
+		idle:       idle,
+		afterFunc:  func(d time.Duration, f func()) stopper { return time.AfterFunc(d, f) },
+	}
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := r.afterFunc(r.idle, func() {
+		r.fired.Store(true)
+		r.cancel()
+	})
+	n, err := r.ReadCloser.Read(p)
+	timer.Stop()
+	if err != nil && !errors.Is(err, io.EOF) && r.fired.Load() {
+		err = fmt.Errorf("%w (%s)", errIdleTimeout, r.idle)
+	}
+	return n, err
 }
