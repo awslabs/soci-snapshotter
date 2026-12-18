@@ -505,9 +505,7 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 	}
 	log.G(lCtx).WithField(remoteSnapshotLogKey, prepareFailed).WithError(err).Debug("skipped preparing remote snapshot")
 	if o.parallelPullUnpack || (o.parallelPullAsFallback && deferToContainerRuntime) {
-		// If parallel pull/unpack fails, then we should not defer to the container runtime
-		// and just return the error.
-		return nil, err
+		return o.deferFailedParallelPull(lCtx, key, base.Labels, mounts, err)
 	}
 
 	// Local snapshot setup failed. Generally means something critical has gone wrong.
@@ -515,6 +513,54 @@ func (o *snapshotter) Prepare(ctx context.Context, key, parent string, opts ...s
 		WithError(err).Warnf("failed to prepare local snapshot; %v", ErrDeferToContainerRuntime)
 	commonmetrics.IncOperationCount(commonmetrics.LocalMountFailureCount, digest.Digest(""))
 	return mounts, nil
+}
+
+// deferFailedParallelPull hands a layer that parallel pull failed to prepare back to
+// the container runtime, which then pulls and unpacks the layer itself, as it does
+// with the overlayfs snapshotter. Lazy loading falls back in the same way.
+//
+// A failed parallel pull leaves the snapshot directory empty, because the layer is
+// unpacked into a temporary directory and moved into place only when the unpack
+// succeeds. The directory is emptied anyway, so that the container runtime always
+// starts from an empty directory.
+func (o *snapshotter) deferFailedParallelPull(ctx context.Context, key string, labels map[string]string, mounts []mount.Mount, pullErr error) ([]mount.Mount, error) {
+	layerDigest := labels[ctdsnapshotters.TargetLayerDigestLabel]
+	if ctx.Err() != nil {
+		// The pull was cancelled. There is no one to hand the layer to.
+		return nil, pullErr
+	}
+	if err := o.emptyUpper(ctx, key); err != nil {
+		log.G(ctx).WithField("layerDigest", layerDigest).WithError(err).Error("cannot empty the snapshot directory after parallel pull failed")
+		return nil, errors.Join(pullErr, err)
+	}
+	commonmetrics.IncOperationCount(commonmetrics.ParallelPullFallbackCount, digest.Digest(layerDigest))
+	log.G(ctx).WithField("layerDigest", layerDigest).WithField(deferredSnapshotLogKey, prepareSucceeded).
+		WithError(pullErr).Warnf("parallel pull failed; %v", ErrDeferToContainerRuntime)
+	return mounts, nil
+}
+
+// emptyUpper removes everything in the upper directory of the active snapshot key.
+func (o *snapshotter) emptyUpper(ctx context.Context, key string) error {
+	ctx, t, err := o.ms.TransactionContext(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer t.Rollback()
+	id, _, _, err := storage.GetInfo(ctx, key)
+	if err != nil {
+		return err
+	}
+	upper := o.upperPath(id)
+	entries, err := os.ReadDir(upper)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(upper, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (o *snapshotter) skipRemoteSnapshotPrepare(ctx context.Context, labels map[string]string) bool {

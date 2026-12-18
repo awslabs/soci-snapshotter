@@ -114,6 +114,9 @@ type unpackJobs struct {
 
 	images map[string]*imageUnpackJob
 	mu     sync.Mutex
+
+	// preloadIDs numbers the calls that add jobs for the layers of an image.
+	preloadIDs atomic.Uint64
 }
 
 func newUnpackJobs(ctx context.Context, parallelConfig *config.Parallel, storage LayerUnpackJobStorage) (*unpackJobs, error) {
@@ -197,12 +200,13 @@ func (jobs *unpackJobs) getOrAddImageJob(imageDigest string) *imageUnpackJob {
 }
 
 // AddLayerJob both adds the job to the in-memory store and creates the requisite folder on disk
-func (jobs *unpackJobs) AddLayerJob(imageDigest, layerDigest string, cancel context.CancelCauseFunc) (*layerUnpackJob, error) {
+func (jobs *unpackJobs) AddLayerJob(imageDigest, layerDigest string, cancel context.CancelCauseFunc, opts ...layerUnpackJobOption) (*layerUnpackJob, error) {
 	jobs.mu.Lock()
 	defer jobs.mu.Unlock()
 
 	imageJob := jobs.getOrAddImageJob(imageDigest)
-	layerJob, err := newLayerUnpackJob(layerDigest, jobs.storage, withImageUnpackJob(imageJob), withCancelCauseFunc(cancel))
+	opts = append([]layerUnpackJobOption{withImageUnpackJob(imageJob), withCancelCauseFunc(cancel)}, opts...)
+	layerJob, err := newLayerUnpackJob(layerDigest, jobs.storage, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +231,71 @@ func (jobs *unpackJobs) checkLayerExists(imageDigest, layerDigest string) error 
 	}
 
 	return nil
+}
+
+// NewPreloadID returns a new ID for the jobs that one call adds for the layers of an image.
+func (jobs *unpackJobs) NewPreloadID() uint64 {
+	return jobs.preloadIDs.Add(1)
+}
+
+// HasActiveJob reports whether the layer has a job that is not cancelled. A pull of the
+// layer needs to add jobs only if it has none.
+func (jobs *unpackJobs) HasActiveJob(imageDigest, layerDigest string) bool {
+	jobs.mu.Lock()
+	defer jobs.mu.Unlock()
+
+	image, ok := jobs.images[imageDigest]
+	if !ok {
+		return false
+	}
+	for _, job := range image.layers[layerDigest] {
+		if job.status.Load() != LayerUnpackJobCancelled {
+			return true
+		}
+	}
+	return false
+}
+
+// CancelPreload marks the unclaimed jobs that were added for the layers of the image
+// with preloadID as cancelled, and removes the ones whose goroutine has finished. Without
+// this, a job whose layer finished unpacking but was not claimed stays in memory after
+// another layer of its preload fails. Jobs whose goroutine is still running remove
+// themselves when it returns.
+//
+// The jobs of one preload share one context, so the callers have already cancelled the
+// downloads of every job of the preload, including claimed ones. CancelPreload does not
+// change the status of claimed jobs or remove them, which is left to the pull that claimed
+// them. Jobs of other preloads, such as those of a concurrent pull of the same image, are
+// not touched.
+func (jobs *unpackJobs) CancelPreload(imageDigest string, preloadID uint64, cause error) {
+	jobs.mu.Lock()
+	defer jobs.mu.Unlock()
+
+	image, ok := jobs.images[imageDigest]
+	if !ok || preloadID == 0 {
+		return
+	}
+	var finished []*layerUnpackJob
+	for _, layerJobs := range image.layers {
+		for _, job := range layerJobs {
+			if job.preloadID != preloadID {
+				continue
+			}
+			// The swap fails if a pull claimed the job in the meantime, or if the job
+			// is cancelled already.
+			if job.status.CompareAndSwap(LayerUnpackJobInProgress, LayerUnpackJobCancelled) {
+				job.cancel(cause)
+			}
+			// A finished goroutine has sent its result on the buffered errCh, and
+			// nothing reads it from a job that is not claimed.
+			if job.status.Load() == LayerUnpackJobCancelled && len(job.errCh) > 0 {
+				finished = append(finished, job)
+			}
+		}
+	}
+	for _, job := range finished {
+		_ = jobs.remove(job)
+	}
 }
 
 func (jobs *unpackJobs) ImageExists(imageDigest string) bool {
@@ -646,6 +715,9 @@ type layerUnpackJob struct {
 	errCh             chan error
 	status            atomic.Value
 	cancel            context.CancelCauseFunc
+	// preloadID identifies the call that added this job together with the jobs of the
+	// image's other layers. It is 0 for a job added on its own.
+	preloadID uint64
 }
 
 func withImageUnpackJob(image *imageUnpackJob) layerUnpackJobOption {
@@ -656,6 +728,12 @@ func withImageUnpackJob(image *imageUnpackJob) layerUnpackJobOption {
 		luj.concurrentDownloadsLimiter = image.concurrentDownloadsLimiter
 		luj.concurrentUnpacksLimiter = image.concurrentUnpacksLimiter
 		luj.bufferPool = image.bufferPool
+	}
+}
+
+func withPreloadID(id uint64) layerUnpackJobOption {
+	return func(job *layerUnpackJob) {
+		job.preloadID = id
 	}
 }
 
