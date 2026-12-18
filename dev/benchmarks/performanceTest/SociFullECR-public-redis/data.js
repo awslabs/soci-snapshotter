@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797553021717,
+  "lastUpdate": 1797556090312,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21358,6 +21358,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-redis-pullTaskDuration",
             "value": 1.8276,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "0x2b3bfa0+git@googlemail.com",
+            "name": "Helio Machado",
+            "username": "0x2b3bfa0"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "f70647bcd89958733905ef768cf1dcb7cb410901",
+          "message": "fix(http): authorize requests on every redirect hop\n\nWhen a registry redirects to a different host that also requires\nauthentication, pulls fail with \"failed to get header via GET with code\n(range GET=401, GET=401)\", while standard containerd pulls of the same\nimage succeed.\n\nThe AuthClient only authorized the original request and let the inner\nhttp.Client follow redirects on its own. Go strips the Authorization\nheader when a redirect leaves the domain, so the redirected request\narrived unauthenticated. Handling the challenge registered credentials\nfor the redirected host, but the retry started again from the original\nURL and was stripped again on the same hop.\n\nMirror containerd's remotes/docker resolver:\n\n- Authorize every redirect hop. Like containerd, the AuthClient makes\n  a shallow copy of the http.Client it is given and sets CheckRedirect\n  on the copy, unless one is already set. The retryable client is\n  shared by many AuthClients, so it is never modified, and the copy\n  still shares its transport and connection pool.\n- Handle more than one challenge per request, up to containerd's limit\n  of 5, so that a pull works when both the registry and the host it\n  redirects to require authentication. A host is still challenged only\n  once per request.\n- Authorize redirects with the context of the caller, which carries\n  the token scope.\n- Return the response of a redirected host whose challenge can't be\n  answered (e.g. an expired pre-signed URL), as before.\n- Don't retry a redirect that can't be authorized.\n- Deduplicate in-flight challenges per host, so that the challenge of\n  a redirected host isn't dropped as a duplicate of the registry's.\n\nHosts that never issue a challenge, such as pre-signed storage URLs,\nstill receive no credentials. A redirected host that does issue one now\nreceives the credentials configured for that host, as with containerd.\n\nAffects every AuthClient request, in both lazy SOCI and\nparallel-pull-unpack modes. Standard containerd pulls are unaffected.\n\nSigned-off-by: Helio Machado <0x2b3bfa0+git@googlemail.com>",
+          "timestamp": "2026-12-17T16:47:53-08:00",
+          "tree_id": "3eece7c6c92a7b88c32d619dd9070cba544fad97",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/f70647bcd89958733905ef768cf1dcb7cb410901"
+        },
+        "date": 1797556086909,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-redis-lazyTaskDuration",
+            "value": 1.9488000000000003,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-redis-localTaskDuration",
+            "value": 0.0236,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-redis-pullTaskDuration",
+            "value": 1.6159999999999999,
             "unit": "Seconds",
             "extra": "P90"
           }
