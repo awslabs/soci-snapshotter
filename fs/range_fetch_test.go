@@ -503,7 +503,6 @@ func TestParallelFetch(t *testing.T) {
 		},
 	}
 	for _, wr := range wrongReplies {
-		wr := wr
 		tests = append(tests, testCase{
 			name:    wr.name,
 			wantErr: wr.wantErr,
