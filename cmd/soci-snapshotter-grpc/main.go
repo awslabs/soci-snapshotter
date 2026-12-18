@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -252,11 +253,31 @@ func serve(ctx context.Context, rpc *grpc.Server, addr string, rs snapshots.Snap
 		}
 	}()
 
+	// Systemd's activation environment can only be consumed once. Keep the
+	// listeners together so each endpoint can claim one by index.
+	var activated []net.Listener
+	if strings.HasPrefix(addr, "fd://") || (cfg.MetricsAddress != "" && !cfg.NoPrometheus && strings.HasPrefix(cfg.MetricsAddress, "fd://")) {
+		var err error
+		activated, err = activation.Listeners()
+		if err != nil {
+			return false, fmt.Errorf("failed to get activated listeners: %w", err)
+		}
+		defer func() {
+			for _, l := range activated {
+				if l != nil {
+					l.Close()
+				}
+			}
+		}()
+	}
+
 	// We need to consider both the existence of MetricsAddress as well as NoPrometheus flag not set
 	if cfg.MetricsAddress != "" && !cfg.NoPrometheus {
 		var l net.Listener
 		var err error
-		if cfg.MetricsNetwork == "unix" {
+		if strings.HasPrefix(cfg.MetricsAddress, "fd://") {
+			l, err = listenFd(ctx, strings.TrimPrefix(cfg.MetricsAddress, "fd://"), activated, false)
+		} else if cfg.MetricsNetwork == "unix" {
 			l, err = listenUnix(cfg.MetricsAddress)
 		} else {
 			l, err = net.Listen(cfg.MetricsNetwork, cfg.MetricsAddress)
@@ -284,7 +305,7 @@ func serve(ctx context.Context, rpc *grpc.Server, addr string, rs snapshots.Snap
 	}
 
 	// Listen and serve
-	l, err := listen(ctx, addr)
+	l, err := listen(ctx, addr, activated)
 	if err != nil {
 		return false, fmt.Errorf("error on listen socket %q: %w", addr, err)
 	}
@@ -392,7 +413,7 @@ func getCriConn(criAddr string) (*grpc.ClientConn, error) {
 	return grpc.NewClient(dialer.DialAddress(criAddr), gopts...)
 }
 
-func listen(ctx context.Context, address string) (net.Listener, error) {
+func listen(ctx context.Context, address string, activated []net.Listener) (net.Listener, error) {
 	protocol, addr, found := strings.Cut(address, "://")
 	if !found {
 		// The address doesn't start with a protocol, assume it's a path to a unix socket
@@ -403,7 +424,7 @@ func listen(ctx context.Context, address string) (net.Listener, error) {
 	case "unix":
 		return listenUnix(addr)
 	case "fd":
-		return listenFd(ctx)
+		return listenFd(ctx, addr, activated, true)
 	default:
 		return nil, fmt.Errorf("unknown protocol for address %s", address)
 	}
@@ -422,21 +443,26 @@ func listenUnix(addr string) (net.Listener, error) {
 	return net.Listen("unix", addr)
 }
 
-func listenFd(ctx context.Context) (net.Listener, error) {
-	listeners, err := activation.Listeners()
-	if err != nil {
-		return nil, err
-	}
-	if len(listeners) == 0 {
-		log.G(ctx).Info("Address was set to listen on a file descriptor, but no file descriptors were passed. Perhaps soci was launched directly without using systemd socket activation?")
-		log.G(ctx).Info("Listening on the default socket address")
-		return listenUnix(defaultAddress)
-	}
-	if len(listeners) > 1 {
-		for _, socket := range listeners {
-			socket.Close()
+func listenFd(ctx context.Context, index string, listeners []net.Listener, allowDefault bool) (net.Listener, error) {
+	if index == "" && allowDefault {
+		if len(listeners) == 0 {
+			log.G(ctx).Info("Address was set to listen on a file descriptor, but no file descriptors were passed. Perhaps soci was launched directly without using systemd socket activation?")
+			log.G(ctx).Info("Listening on the default socket address")
+			return listenUnix(defaultAddress)
 		}
-		return nil, errors.New("soci only supports a single systemd socket on activation")
+		if len(listeners) > 1 {
+			return nil, errors.New("soci only supports a single systemd socket on activation without an index")
+		}
+		index = "0"
 	}
-	return listeners[0], nil
+	i, err := strconv.Atoi(index)
+	if err != nil || i < 0 || i >= len(listeners) {
+		return nil, fmt.Errorf("invalid systemd socket index %q", index)
+	}
+	l := listeners[i]
+	if l == nil {
+		return nil, fmt.Errorf("systemd socket index %d is unavailable or already in use", i)
+	}
+	listeners[i] = nil
+	return l, nil
 }
