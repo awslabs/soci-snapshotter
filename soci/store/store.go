@@ -30,6 +30,7 @@ import (
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/defaults"
 	"github.com/containerd/errdefs"
+	"github.com/containerd/log"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"oras.land/oras-go/v2/content/oci"
@@ -325,11 +326,33 @@ func (s *ContainerdStore) Push(ctx context.Context, expected ocispec.Descriptor,
 	if err != nil {
 		return err
 	}
-	writer, err := content.OpenWriter(ctx, client.ContentStore(), content.WithRef(expected.Digest.String()))
+	return pushToContentStore(ctx, client.ContentStore(), expected, reader)
+}
+
+// pushToContentStore writes reader to cs and commits it as expected.
+//
+// The writer's ref is derived from the digest, so containerd resumes any ingest
+// that an earlier, failed push of the same content left behind. reader always
+// starts at byte 0, so the ingest is truncated before writing, and it is aborted
+// if this push fails so that it does not get in the way of the next attempt.
+func pushToContentStore(ctx context.Context, cs content.Store, expected ocispec.Descriptor, reader io.Reader) (retErr error) {
+	ref := expected.Digest.String()
+	writer, err := content.OpenWriter(ctx, cs, content.WithRef(ref))
 	if err != nil {
 		return err
 	}
-	defer writer.Close()
+	defer func() {
+		writer.Close()
+		if retErr != nil {
+			if err := cs.Abort(ctx, ref); err != nil && !errdefs.IsNotFound(err) {
+				log.G(ctx).WithError(err).WithField("ref", ref).Warn("failed to abort ingest after failed push")
+			}
+		}
+	}()
+
+	if err := writer.Truncate(0); err != nil {
+		return fmt.Errorf("failed to truncate ingest %s: %w", ref, err)
+	}
 
 	// gRPC message size limit includes some overhead that cannot be calculated from here
 	buf := make([]byte, defaults.DefaultMaxRecvMsgSize/2)
