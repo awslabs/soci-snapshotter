@@ -152,9 +152,9 @@ func newIdleTestLayer(t *testing.T) ([]byte, ocispec.Descriptor) {
 	return layer, ocispec.Descriptor{Digest: digest.FromBytes(layer), Size: int64(len(layer))}
 }
 
-// TestReplyWithoutBytesFailsTheDownload stops sending bytes partway through one reply. The
-// download must fail with errIdleTimeout instead of waiting.
-func TestReplyWithoutBytesFailsTheDownload(t *testing.T) {
+// TestReplyWithoutBytesResumes stops sending bytes partway through one reply. The read must
+// time out, and the downloader must request the missing bytes.
+func TestReplyWithoutBytesResumes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// chunkSize 0 downloads the layer in one request.
@@ -169,12 +169,15 @@ func TestReplyWithoutBytesFailsTheDownload(t *testing.T) {
 			srv := serverThatStops(t, layer, tc.stop)
 
 			start := time.Now()
-			_, err := fetchIdleTestLayer(t, srv, desc, tc.chunkSize)
-			if !errors.Is(err, errIdleTimeout) {
-				t.Fatalf("expected %v, got %v", errIdleTimeout, err)
+			got, err := fetchIdleTestLayer(t, srv, desc, tc.chunkSize)
+			if err != nil {
+				t.Fatalf("download failed: %v", err)
+			}
+			if !bytes.Equal(got, layer) {
+				t.Fatal("downloaded layer differs from the layer")
 			}
 			if elapsed := time.Since(start); elapsed > 5*time.Second {
-				t.Fatalf("the download took %s to fail", elapsed)
+				t.Fatalf("the download took %s", elapsed)
 			}
 		})
 	}
