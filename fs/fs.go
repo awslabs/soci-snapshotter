@@ -553,7 +553,12 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 
 					// We don't have to preauthorize if we only do one request at a time
 					if fs.inProgressImageUnpacks.imagePullCfg.MaxConcurrentDownloadsPerImage != 1 {
-						_, err = remoteStore.doInitialFetch(ctx, constructRef(refspec, desc))
+						var whole io.ReadCloser
+						_, whole, err = remoteStore.doInitialFetch(ctx, constructRef(refspec, desc))
+						if whole != nil {
+							// This request only authorizes. Each layer downloads itself.
+							socihttp.Drain(whole)
+						}
 						if err != nil {
 							return fmt.Errorf("error doing initial client fetch: %w", err)
 						}
