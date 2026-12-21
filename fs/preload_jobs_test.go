@@ -108,7 +108,7 @@ func TestCancelPreloadRemovesUnclaimedJobsOfThePreload(t *testing.T) {
 			t.Errorf("%s unclaimed job of the failed preload: status %v, want cancelled", name, got)
 		}
 	}
-	// The jobs of a preload share one context, so the claimed job's download is
+	// In this test the jobs share one context, so the claimed job's download is
 	// cancelled too, but its status stays claimed and it stays in place.
 	if !errors.Is(context.Cause(failed.ctx), cause) {
 		t.Errorf("context of the failed preload: cause %v, want %v", context.Cause(failed.ctx), cause)

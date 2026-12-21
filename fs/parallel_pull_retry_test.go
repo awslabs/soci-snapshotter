@@ -40,38 +40,55 @@ import (
 	"oras.land/oras-go/v2/content/memory"
 )
 
-// TestRetryAfterLayerFailsWhenSiblingFinished fails the third layer after the
-// first layer was pulled and the second layer finished unpacking. The second
-// layer has no goroutine left to remove its job. A retry must start from fresh jobs.
-func TestRetryAfterLayerFailsWhenSiblingFinished(t *testing.T) {
+// downloadsOf returns the number of GETs of the layer's blob, without the
+// authorization request.
+func (p *pullFixture) downloadsOf(layer int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.downloads[p.layers[layer].Digest.String()]
+}
+
+// TestFailedLayerDoesNotCancelLaterLayers fails the middle of three layers, as a pull
+// that falls back to the container runtime for that layer does, and then prepares the
+// last layer. The last layer must use the job of the first preload, and each layer
+// other than the failed one must be downloaded once.
+func TestFailedLayerDoesNotCancelLaterLayers(t *testing.T) {
 	t.Parallel()
 	p := newPullFixture(t, 3)
-	layer1Done := p.finished(t, 1)
+	layer2Done := p.finished(t, 2)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	failLayer2 := make(chan struct{})
-	p.failLayerAfter(2, 0, failLayer2)
+	// Layer 1 fails after layer 2 has finished, so that a cancel of the other layers
+	// would find layer 2's job and remove it.
+	p.failLayerAfter(1, 0, layer2Done)
 
 	if err := p.mount(ctx, 0); err != nil {
 		t.Fatalf("pull of layer 0 failed: %v", err)
 	}
-	<-layer1Done
-	close(failLayer2)
-	p.fs.premounts.Wait()
-
-	p.setFault(2, nil)
+	if err := p.mount(ctx, 1); err == nil {
+		t.Fatal("expected the pull of layer 1 to fail")
+	}
+	if !p.fs.inProgressImageUnpacks.HasActiveJob(p.imageDigest, p.layers[2].Digest.String()) {
+		t.Fatal("expected layer 2 to keep its job after layer 1 failed")
+	}
 	if err := p.mount(ctx, 2); err != nil {
-		t.Fatalf("retry of layer 2 failed: %v", err)
+		t.Fatalf("pull of layer 2 failed: %v", err)
 	}
 	p.fs.premounts.Wait()
+	for _, layer := range []int{0, 2} {
+		if n := p.downloadsOf(layer); n != 1 {
+			t.Errorf("expected layer %d to be downloaded once, got %d downloads", layer, n)
+		}
+	}
 	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
 		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
 	}
 }
 
-// TestRetryAfterFirstLayerFails fails layer 0 before any other layer finished
-// unpacking. Every layer job removes itself, so a retry starts from fresh jobs.
+// TestRetryAfterFirstLayerFails fails layer 0 while layers 1 and 2 are still
+// downloading. A retry of layer 0 must add a job only for layer 0, and layers 1 and 2
+// must use the jobs of the first preload.
 func TestRetryAfterFirstLayerFails(t *testing.T) {
 	t.Parallel()
 	p := newPullFixture(t, 3)
@@ -95,29 +112,62 @@ func TestRetryAfterFirstLayerFails(t *testing.T) {
 	if err := p.mount(ctx, 0); err == nil {
 		t.Fatal("expected the pull of layer 0 to fail")
 	}
-	p.fs.premounts.Wait()
 	close(hold)
 
 	p.setFault(0, nil)
-	p.setFault(1, nil)
-	p.setFault(2, nil)
 	for layer := range 3 {
 		if err := p.mount(ctx, layer); err != nil {
 			t.Fatalf("retry of layer %d failed: %v", layer, err)
 		}
 	}
 	p.fs.premounts.Wait()
+	for _, layer := range []int{1, 2} {
+		if n := p.downloadsOf(layer); n != 1 {
+			t.Errorf("expected layer %d to be downloaded once, got %d downloads", layer, n)
+		}
+	}
 	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
 		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
 	}
 }
 
-// downloadsOf returns the number of GETs of the layer's blob, without the
-// authorization request.
-func (p *pullFixture) downloadsOf(layer int) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.downloads[p.layers[layer].Digest.String()]
+// TestFailedRebaseKeepsLaterLayers fails the rebase of the second of three layers into a
+// mountpoint that is not empty, after every layer finished unpacking. The third layer
+// must keep its job, and its pull must use that job.
+func TestFailedRebaseKeepsLaterLayers(t *testing.T) {
+	t.Parallel()
+	p := newPullFixture(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := p.mount(ctx, 0); err != nil {
+		t.Fatalf("pull of layer 0 failed: %v", err)
+	}
+	p.fs.premounts.Wait()
+
+	mountpoint := filepath.Join(p.mountRoot, "not-empty", "fs")
+	if err := os.MkdirAll(mountpoint, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mountpoint, "file"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := p.fs.mountParallel(ctx, p.layers[1], p.imageDigest, mountpoint, func() error {
+		t.Fatal("unexpected preload: layer 1 has a job")
+		return nil
+	})
+	if !errors.Is(err, gofs.ErrExist) {
+		t.Fatalf("expected the rebase into a mountpoint that is not empty to fail, got %v", err)
+	}
+	if err := p.mount(ctx, 2); err != nil {
+		t.Fatalf("pull of layer 2 failed: %v", err)
+	}
+	if n := p.downloadsOf(2); n != 1 {
+		t.Errorf("expected layer 2 to be downloaded once, got %d downloads", n)
+	}
+	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
+		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
+	}
 }
 
 // TestRetryFromClaimedLayerKeepsLaterJobs pulls layer 0 and then pulls the image again
@@ -146,6 +196,118 @@ func TestRetryFromClaimedLayerKeepsLaterJobs(t *testing.T) {
 	}
 	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
 		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
+	}
+}
+
+// TestCancelledPullCancelsLaterLayers cancels the pull while Prepare of layer 1 waits for
+// its job. No Prepare call will claim the job of layer 2, so it must be cancelled and
+// removed.
+func TestCancelledPullCancelsLaterLayers(t *testing.T) {
+	t.Parallel()
+	p := newPullFixture(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Hold the downloads of layers 1 and 2 until their request is cancelled.
+	for _, layer := range []int{1, 2} {
+		p.setFault(layer, func(w http.ResponseWriter, r *http.Request) bool {
+			select {
+			case <-p.stop:
+			case <-r.Context().Done():
+			}
+			return true
+		})
+	}
+	if err := p.mount(ctx, 0); err != nil {
+		t.Fatalf("pull of layer 0 failed: %v", err)
+	}
+
+	pullCtx, cancelPull := context.WithCancel(ctx)
+	layer1 := p.layers[1].Digest.String()
+	setHook(t, &p.fs.hooks.beforeClaim, func(_, layer string) {
+		if layer == layer1 {
+			cancelPull()
+		}
+	})
+	if err := p.mount(pullCtx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected the cancelled pull of layer 1 to fail with %v, got %v", context.Canceled, err)
+	}
+	p.fs.premounts.Wait()
+	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
+		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
+	}
+}
+
+// TestRetryReusesJobsOfAbandonedPull fails layer 1, after which containerd falls back for
+// that layer and then stops the pull before Prepare of layer 2. A retry of the pull from
+// layer 1 must use the job of layer 2 from the first pull.
+func TestRetryReusesJobsOfAbandonedPull(t *testing.T) {
+	t.Parallel()
+	p := newPullFixture(t, 3)
+	layer2Done := p.finished(t, 2)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	p.failLayerAfter(1, 0, closedChan())
+	if err := p.mount(ctx, 0); err != nil {
+		t.Fatalf("pull of layer 0 failed: %v", err)
+	}
+	if err := p.mount(ctx, 1); err == nil {
+		t.Fatal("expected the pull of layer 1 to fail")
+	}
+	<-layer2Done
+
+	p.setFault(1, nil)
+	for _, layer := range []int{1, 2} {
+		if err := p.mount(ctx, layer); err != nil {
+			t.Fatalf("retry of layer %d failed: %v", layer, err)
+		}
+	}
+	p.fs.premounts.Wait()
+	if n := p.downloadsOf(2); n != 1 {
+		t.Errorf("expected layer 2 to be downloaded once, got %d downloads", n)
+	}
+	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
+		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
+	}
+}
+
+// TestConcurrentPullsShareJobsOfLaterLayers runs two pulls of one image whose Prepare
+// calls for layer 1 both find the job of layer 1 before either claims it. Each job can be
+// claimed once, so one of the two finds no job, and Prepare falls back to the container
+// runtime for it. Layer 1 is downloaded once.
+func TestConcurrentPullsShareJobsOfLaterLayers(t *testing.T) {
+	t.Parallel()
+	p := newPullFixture(t, 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := p.mount(ctx, 0); err != nil {
+		t.Fatalf("pull of layer 0 failed: %v", err)
+	}
+	layer1 := p.layers[1].Digest.String()
+	var otherErr error
+	setHook(t, &p.fs.hooks.beforeClaim, func(_, layer string) {
+		if layer == layer1 {
+			// The other pull checks and claims the job of layer 1 between this
+			// pull's check and its claim.
+			p.fs.hooks.beforeClaim = nil
+			otherErr = p.mount(ctx, 1)
+		}
+	})
+	err := p.mount(ctx, 1)
+	if otherErr != nil {
+		t.Fatalf("pull of layer 1 that claimed the job first failed: %v", otherErr)
+	}
+	if !errors.Is(err, ErrLayerHasNoJobs) && !errors.Is(err, ErrImageUnpackJobNotFound) {
+		t.Fatalf("expected the other pull of layer 1 to find no job, got %v", err)
+	}
+	if err := p.mount(ctx, 2); err != nil {
+		t.Fatalf("pull of layer 2 failed: %v", err)
+	}
+	p.fs.premounts.Wait()
+	if n := p.downloadsOf(1); n != 1 {
+		t.Errorf("expected layer 1 to be downloaded once, got %d downloads", n)
 	}
 }
 
@@ -218,40 +380,6 @@ func TestRetryWhileAnotherLayerIsClaimed(t *testing.T) {
 	}
 }
 
-// TestFailedRebaseRemovesFinishedSiblings pulls the second layer into a mountpoint that
-// is not empty, after every layer finished unpacking. The rebase fails, and the job of
-// the third layer, which nothing else would claim or remove, must be removed as well.
-func TestFailedRebaseRemovesFinishedSiblings(t *testing.T) {
-	t.Parallel()
-	p := newPullFixture(t, 3)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	if err := p.mount(ctx, 0); err != nil {
-		t.Fatalf("pull of layer 0 failed: %v", err)
-	}
-	p.fs.premounts.Wait()
-
-	mountpoint := filepath.Join(p.mountRoot, "not-empty", "fs")
-	if err := os.MkdirAll(mountpoint, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(mountpoint, "file"), []byte("x"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	desc := p.layers[1]
-	err := p.fs.mountParallel(ctx, desc, p.imageDigest, mountpoint, func() error {
-		t.Fatal("unexpected preload: layer 1 has a job")
-		return nil
-	})
-	if !errors.Is(err, gofs.ErrExist) {
-		t.Fatalf("expected the rebase into a mountpoint that is not empty to fail, got %v", err)
-	}
-	if images, layerJobs := p.jobCount(); images != 0 || layerJobs != 0 {
-		t.Fatalf("expected no image record or layer job to remain, found %d image records and %d layer jobs", images, layerJobs)
-	}
-}
-
 var errInjected = errors.New("injected failure")
 
 // setHook sets a test hook for the duration of the test.
@@ -279,16 +407,16 @@ func (p *pullFixture) layerJob(layer int) *layerUnpackJob {
 	return nil
 }
 
-// failPreloadOf does what premount does when the download of job's layer fails, except
-// that it leaves the removal of job to CancelPreload.
+// failPreloadOf cancels job and the other jobs of its preload, as premountLayers does
+// when adding a job fails.
 func (p *pullFixture) failPreloadOf(job *layerUnpackJob) {
 	job.Cancel(errInjected)
 	p.fs.inProgressImageUnpacks.CancelPreload(job.imageDigest, job.preloadID, errInjected)
 }
 
 // TestJobCancelledBetweenCheckAndClaim fails layer 2 after the pull of layer 1 has found
-// the job of layer 1 and before it claims it. The failure of layer 2 cancels the whole
-// preload, including the job of layer 1. The pull fails once. The next pulls of layers 1 and 2 must start
+// the job of layer 1 and before it claims it. The test then cancels the whole preload, as
+// premountLayers does when adding a job fails, including the job of layer 1. The pull fails once. The next pulls of layers 1 and 2 must start
 // new jobs and succeed, and no job may be left behind.
 func TestJobCancelledBetweenCheckAndClaim(t *testing.T) {
 	t.Parallel()
