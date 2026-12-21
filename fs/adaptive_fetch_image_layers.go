@@ -701,7 +701,12 @@ func (job *layerUnpackJob) AcquireDownload(ctx context.Context, n int64) error {
 	if err := job.concurrentDownloadsLimiter.Acquire(ctx, n); err != nil {
 		return err
 	}
-	return job.globalConcurrentDownloadsLimiter.Acquire(ctx, n)
+	if err := job.globalConcurrentDownloadsLimiter.Acquire(ctx, n); err != nil {
+		// Release the per image slots that were already acquired.
+		job.concurrentDownloadsLimiter.Release(n)
+		return err
+	}
+	return nil
 }
 
 func (job *layerUnpackJob) ReleaseDownload(n int64) {
