@@ -454,6 +454,10 @@ type filesystem struct {
 	resolverConfig              config.ResolverConfig
 	containerd                  *store.ContainerdClient
 	inProgressImageUnpacks      *unpackJobs
+	// premounts tracks the goroutines started by premountLayers.
+	premounts sync.WaitGroup
+	// hooks are nil outside tests.
+	hooks preloadHooks
 }
 
 // isInsecureHost reports whether the given registry host is configured as an
@@ -501,15 +505,31 @@ func (fs *filesystem) MountParallel(ctx context.Context, mountpoint string, labe
 	if !ok {
 		return errors.New("layer has no image manifest attached")
 	}
-	// If lazy-loading is disabled and the image has no jobs associated with it, start premounting all jobs
-	if !fs.inProgressImageUnpacks.ImageExists(imageDigest) {
-		err := fs.preloadAllLayers(ctx, desc, imageDigest, refspec, s.Hosts)
-		if err != nil {
+	return fs.mountParallel(ctx, desc, imageDigest, mountpoint, func() error {
+		return fs.preloadAllLayers(ctx, desc, imageDigest, refspec, s.Hosts)
+	})
+}
+
+// mountParallel starts premounting the layer described by desc and the layers after it
+// with preload if the layer has no job that can still finish, and then rebases the job of
+// the layer onto mountpoint.
+func (fs *filesystem) mountParallel(ctx context.Context, desc ocispec.Descriptor, imageDigest, mountpoint string, preload func() error) error {
+	// If lazy-loading is disabled and this layer has no job that can still finish, start
+	// premounting this layer and the ones after it. A layer whose job was cancelled because
+	// an earlier pull of the image failed gets new jobs, so that a retry can succeed.
+	//
+	// The check and the claim are not atomic. If another pull's job is cancelled in
+	// between, this pull fails once, and the next pull of the layer adds new jobs.
+	if !fs.inProgressImageUnpacks.HasActiveJob(imageDigest, desc.Digest.String()) {
+		if err := preload(); err != nil {
 			return fmt.Errorf("failed to preload layers for image manifest digest %s: %w", imageDigest, err)
 		}
 	}
+	if fs.hooks.beforeClaim != nil {
+		fs.hooks.beforeClaim(imageDigest, desc.Digest.String())
+	}
 
-	err = fs.rebase(ctx, desc.Digest, imageDigest, mountpoint)
+	err := fs.rebase(ctx, desc.Digest, imageDigest, mountpoint)
 	if err != nil {
 		return fmt.Errorf("failed to rebase layer %s: %w", desc.Digest, err)
 	}
@@ -534,11 +554,37 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 	if err != nil {
 		return err
 	}
+	return fs.premountLayers(ctx, premountRequest{
+		namespace:   ns,
+		desc:        desc,
+		imageDigest: imageDigest,
+		refspec:     refspec,
+		manifest:    manifest,
+		diffIDMap:   diffIDMap,
+		sources:     sources,
+	})
+}
+
+// premountRequest describes the layers that premountLayers adds jobs for.
+type premountRequest struct {
+	namespace   string
+	desc        ocispec.Descriptor
+	imageDigest string
+	refspec     reference.Spec
+	manifest    *ocispec.Manifest
+	diffIDMap   map[string]digest.Digest
+	sources     []*orasBlobStore
+}
+
+// premountLayers adds a job for every layer of manifest from desc onwards and starts
+// a goroutine that fetches and unpacks each of them.
+func (fs *filesystem) premountLayers(ctx context.Context, req premountRequest) error {
 	// Authorize against the image registry up front; mirrors are tried per layer.
-	remoteStore := sources[len(sources)-1]
+	remoteStore := req.sources[len(req.sources)-1]
 
 	premountCtx, cancel := context.WithCancelCause(context.Background())
-	premountCtx = namespaces.WithNamespace(premountCtx, ns)
+	preloadID := fs.inProgressImageUnpacks.NewPreloadID()
+	premountCtx = namespaces.WithNamespace(premountCtx, req.namespace)
 	premountCtx = socihttp.WithCustomHeaders(premountCtx, socihttp.CustomHeaders(ctx))
 
 	premountAll := func() error {
@@ -546,15 +592,14 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 		// Since layer order is deterministic, we can safely assume that
 		// every layer after this needs to be premounted as well.
 		startPremounting := false
-		for _, l := range manifest.Layers {
+		for _, l := range req.manifest.Layers {
 			if images.IsLayerType(l.MediaType) {
-				if l.Digest.String() == desc.Digest.String() {
+				if l.Digest.String() == req.desc.Digest.String() {
 					startPremounting = true
 
 					// We don't have to preauthorize if we only do one request at a time
 					if fs.inProgressImageUnpacks.imagePullCfg.MaxConcurrentDownloadsPerImage != 1 {
-						var whole io.ReadCloser
-						_, whole, err = remoteStore.doInitialFetch(ctx, constructRef(refspec, desc))
+						_, whole, err := remoteStore.doInitialFetch(ctx, constructRef(req.refspec, req.desc))
 						if whole != nil {
 							// This request only authorizes. Each layer downloads itself.
 							socihttp.Drain(whole)
@@ -565,11 +610,22 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 					}
 				}
 				if startPremounting {
-					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(imageDigest, l.Digest.String(), cancel)
+					// A later layer that still has an active job keeps that job, for example
+					// when containerd retries a pull that it stopped after this layer's job
+					// was added. Claim takes the first job of a layer, so a second job would
+					// never be claimed.
+					if l.Digest.String() != req.desc.Digest.String() && fs.inProgressImageUnpacks.HasActiveJob(req.imageDigest, l.Digest.String()) {
+						continue
+					}
+					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(req.imageDigest, l.Digest.String(), cancel, withPreloadID(preloadID))
 					if err != nil {
 						return fmt.Errorf("error adding layer job: %w", err)
 					}
-					go fs.premount(premountCtx, l, sources, diffIDMap, layerJob)
+					fs.premounts.Add(1)
+					go func() {
+						defer fs.premounts.Done()
+						fs.premount(premountCtx, l, req.sources, req.diffIDMap, layerJob)
+					}()
 				}
 			}
 		}
@@ -578,8 +634,11 @@ func (fs *filesystem) preloadAllLayers(ctx context.Context, desc ocispec.Descrip
 
 	if err := premountAll(); err != nil {
 		cancel(err)
+		// Jobs whose goroutine finished before the cancel would stay behind otherwise.
+		fs.inProgressImageUnpacks.CancelPreload(req.imageDigest, preloadID, err)
+		return err
 	}
-	return err
+	return nil
 }
 
 // newBlobSources returns one blob store per registry host, in the order they
@@ -697,11 +756,29 @@ func (fs *filesystem) premount(ctx context.Context, desc ocispec.Descriptor, sou
 			err = cErr
 		}
 		if err != nil {
+			// The other layers of this preload cannot be used either. Mark them cancelled
+			// before their shared context is cancelled, so that no pull claims one of them
+			// in between, and remove the ones that finished unpacking, which nothing else
+			// would remove.
+			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
 			layerJob.Cancel(err)
 			fs.inProgressImageUnpacks.Remove(layerJob)
 		}
+		if fs.hooks.beforePremountResult != nil {
+			fs.hooks.beforePremountResult(layerJob, err)
+		}
+		// finished tells CancelPreload that nothing else will remove this job.
+		layerJob.finished.Store(true)
 		layerJob.errCh <- err
 		close(layerJob.errCh)
+		// CancelPreload removes only jobs that have finished. If it cancelled this job
+		// while it was finishing, the job is removed here.
+		if err == nil && layerJob.status.Load() == LayerUnpackJobCancelled {
+			fs.inProgressImageUnpacks.Remove(layerJob)
+		}
+		if fs.hooks.afterPremount != nil {
+			fs.hooks.afterPremount(layerJob)
+		}
 	}()
 
 	uncompressedDigest, ok := diffIDMap[desc.Digest.String()]
@@ -739,7 +816,22 @@ func (fs *filesystem) premount(ctx context.Context, desc ocispec.Descriptor, sou
 	return err
 }
 
-func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDigest, mountpoint string) error {
+// preloadHooks are functions that tests set on a filesystem to run another pull's action
+// at the points where parallel pulls of one image interleave. They are nil outside tests.
+type preloadHooks struct {
+	// beforeClaim runs in mountParallel between the check for an active job and the
+	// claim of the layer's job.
+	beforeClaim func(imageDigest, layerDigest string)
+	// beforePremountResult runs in premount after the last check for a cancelled
+	// context and before the result is sent.
+	beforePremountResult func(job *layerUnpackJob, err error)
+	// afterPremount runs when a premount goroutine has finished.
+	afterPremount func(job *layerUnpackJob)
+}
+
+// rebase claims the job of the layer and moves its unpacked files to mountpoint. The
+// error is a named result so that the deferred cleanup sees every error that is returned.
+func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDigest, mountpoint string) (err error) {
 	layerJob, err := fs.inProgressImageUnpacks.Claim(imageDigest, dgst.String())
 	if err != nil {
 		return fmt.Errorf("error attempting to claim job to rebase: %w", err)
@@ -747,6 +839,7 @@ func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDiges
 
 	defer func() {
 		if err != nil {
+			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
 			layerJob.Cancel(err)
 		}
 		fs.inProgressImageUnpacks.Remove(layerJob)
