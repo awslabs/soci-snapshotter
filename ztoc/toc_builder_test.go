@@ -17,6 +17,7 @@
 package ztoc
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/awslabs/soci-snapshotter/util/testutil"
 	"github.com/awslabs/soci-snapshotter/ztoc/compression"
 	"github.com/klauspost/compress/zstd"
+	"go.uber.org/goleak"
 )
 
 func TestTocBuilder(t *testing.T) {
@@ -120,5 +122,43 @@ func TestTocBuilder(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTocBuilderZstdReleasesDecoder(t *testing.T) {
+	r := testutil.NewTestRand(t)
+	tarData, err := io.ReadAll(testutil.BuildTar([]testutil.TarEntry{
+		testutil.File("test1", string(r.RandomByteData(64000))),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Data after the end of the archive is not read by the TOC builder, so
+	// the decoder does not reach the end of the stream.
+	tarData = append(tarData, make([]byte, 1<<20)...)
+	var compressed bytes.Buffer
+	enc, err := zstd.NewWriter(&compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enc.Write(tarData); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tarFile, _, err := testutil.WriteTarToTempFile("toc_builder", &compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tarFile)
+
+	builder := NewTocBuilder()
+	builder.RegisterTarProvider(compression.Zstd, TarProviderZstd)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	for range 10 {
+		if _, _, err := builder.TocFromFile(compression.Zstd, tarFile); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

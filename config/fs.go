@@ -55,6 +55,9 @@ type FSConfig struct {
 	NoPrometheus                   bool   `toml:"no_prometheus"`
 	MountTimeoutSec                int64  `toml:"mount_timeout_sec"`
 	FuseMetricsEmitWaitDurationSec int64  `toml:"fuse_metrics_emit_wait_duration_sec"`
+	// MaxConcurrentZstdDecodes limits the number of spans of zstd layers
+	// that the snapshotter decompresses at the same time.
+	MaxConcurrentZstdDecodes int `toml:"max_concurrent_zstd_decodes"`
 
 	RetryableHTTPClientConfig `toml:"http"`
 	BlobConfig                `toml:"blob"`
@@ -227,6 +230,9 @@ func parseFSConfig(cfg *Config) error {
 	// If MaxConcurrency is negative, disable concurrency limits entirely.
 	if cfg.MaxConcurrency < 0 {
 		cfg.MaxConcurrency = 0
+	}
+	if cfg.MaxConcurrentZstdDecodes <= 0 {
+		cfg.MaxConcurrentZstdDecodes = defaultMaxConcurrentZstdDecodes
 	}
 	// If PrefetchConfig.MaxConcurrency is negative, disable concurrency limits entirely.
 	if cfg.PrefetchConfig.MaxConcurrency < 0 {
