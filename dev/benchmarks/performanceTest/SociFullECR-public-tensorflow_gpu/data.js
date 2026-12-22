@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797556082577,
+  "lastUpdate": 1797963789673,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21320,6 +21320,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-tensorflow_gpu-pullTaskDuration",
             "value": 4.5582,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jamesmt@amazon.com",
+            "name": "James Thompson",
+            "username": "jamesmthompson"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "07973139b70e1831e7572bf8cedf1def49a178cd",
+          "message": "parallel pull: validate range replies\n\nOn main, GetContentWithRange accepts a 200 reply to a ranged GET as if\nit were a 206. When a server ignores Range, it answers every chunk\nrequest with the whole layer, and the downloader writes the first bytes\nof the layer at every chunk offset. The first request in\ndoInitialFetch accepts a 200 that carries Accept-Ranges: bytes in the\nsame way.\n\nWith this change, GetContentWithRange accepts a reply only if the\nstatus is 206 and Content-Range equals the requested range. When\nContent-Length is present, it must equal the length of the requested\nrange. When a reply does not match, the downloader fails the layer\ndownload with an error that names the requested and the received\nrange, and does not retry the chunk request.\n\nA 200 reply to a ranged GET means that the server does not support\nranges, and its body is the whole layer. When the server answers the\nfirst request in doInitialFetch with a 200, the downloader writes that\nbody as the layer. When the server answers a later chunk request with\na 200, the downloader cancels the in-flight chunk requests of the\nlayer, discards the partly written file and downloads the layer with\none plain GET. The downloader falls back for that layer only.\n\nThe downloader drains rejected replies with socihttp.Drain, so that the\nconnection can be reused on HTTP/1.1. parseContentRange accepts a\ncase-insensitive unit and requires the size to be * or a number\ngreater than the last byte. doInitialFetch logs a warning when the\nreply to the first ranged request is not a 206. After downloading a\nchunk fails, multiRequestFetchWrite starts no further chunk requests\nand waits for the running ones. On main, its early return skips\neg.Wait(), which leaks goroutines.\n\nThe first request of a layer takes a download slot, so that a whole\nlayer sent in reply to it does not wait open for a slot. When\nAcquireDownload takes a slot of the image and then fails to take a\nglobal slot, it releases the slot of the image. On main, it keeps that\nslot.\n\nPrepared with GenAI.\n\nSigned-off-by: James Thompson <jamesmt@amazon.com>",
+          "timestamp": "2026-12-22T13:11:42-05:00",
+          "tree_id": "a33f718d3a764404f3d829e88f4b4b1d07d10c50",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/07973139b70e1831e7572bf8cedf1def49a178cd"
+        },
+        "date": 1797963783483,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-lazyTaskDuration",
+            "value": 12.9768,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-localTaskDuration",
+            "value": 2.237,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-tensorflow_gpu-pullTaskDuration",
+            "value": 2.4712,
             "unit": "Seconds",
             "extra": "P90"
           }
