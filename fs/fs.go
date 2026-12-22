@@ -582,9 +582,8 @@ func (fs *filesystem) premountLayers(ctx context.Context, req premountRequest) e
 	// Authorize against the image registry up front; mirrors are tried per layer.
 	remoteStore := req.sources[len(req.sources)-1]
 
-	premountCtx, cancel := context.WithCancelCause(context.Background())
 	preloadID := fs.inProgressImageUnpacks.NewPreloadID()
-	premountCtx = namespaces.WithNamespace(premountCtx, req.namespace)
+	premountCtx := namespaces.WithNamespace(context.Background(), req.namespace)
 	premountCtx = socihttp.WithCustomHeaders(premountCtx, socihttp.CustomHeaders(ctx))
 
 	premountAll := func() error {
@@ -617,14 +616,19 @@ func (fs *filesystem) premountLayers(ctx context.Context, req premountRequest) e
 					if l.Digest.String() != req.desc.Digest.String() && fs.inProgressImageUnpacks.HasActiveJob(req.imageDigest, l.Digest.String()) {
 						continue
 					}
-					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(req.imageDigest, l.Digest.String(), cancel, withPreloadID(preloadID))
+					// Each layer has its own context, so that a failure of one layer cancels
+					// only that layer. With the fallback to the container runtime, the pull
+					// goes on and the later Prepare calls claim the other layers.
+					layerCtx, layerCancel := context.WithCancelCause(premountCtx)
+					layerJob, err := fs.inProgressImageUnpacks.AddLayerJob(req.imageDigest, l.Digest.String(), layerCancel, withPreloadID(preloadID))
 					if err != nil {
+						layerCancel(err)
 						return fmt.Errorf("error adding layer job: %w", err)
 					}
 					fs.premounts.Add(1)
 					go func() {
 						defer fs.premounts.Done()
-						fs.premount(premountCtx, l, req.sources, req.diffIDMap, layerJob)
+						fs.premount(layerCtx, l, req.sources, req.diffIDMap, layerJob)
 					}()
 				}
 			}
@@ -633,8 +637,8 @@ func (fs *filesystem) premountLayers(ctx context.Context, req premountRequest) e
 	}
 
 	if err := premountAll(); err != nil {
-		cancel(err)
-		// Jobs whose goroutine finished before the cancel would stay behind otherwise.
+		// Cancel the jobs that this call added, and remove the ones whose goroutine has
+		// finished.
 		fs.inProgressImageUnpacks.CancelPreload(req.imageDigest, preloadID, err)
 		return err
 	}
@@ -781,11 +785,9 @@ func (fs *filesystem) premount(ctx context.Context, desc ocispec.Descriptor, sou
 			err = cErr
 		}
 		if err != nil {
-			// The other layers of this preload cannot be used either. Mark them cancelled
-			// before their shared context is cancelled, so that no pull claims one of them
-			// in between, and remove the ones that finished unpacking, which nothing else
-			// would remove.
-			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
+			// Only this layer's job is cancelled. Prepare falls back to the container
+			// runtime for this layer, and the later Prepare calls of the pull claim the
+			// jobs of the other layers.
 			layerJob.Cancel(err)
 			fs.inProgressImageUnpacks.Remove(layerJob)
 		}
@@ -863,8 +865,12 @@ func (fs *filesystem) rebase(ctx context.Context, dgst digest.Digest, imageDiges
 	}
 
 	defer func() {
-		if err != nil {
+		if err != nil && ctx.Err() != nil {
+			// The pull was cancelled, so no Prepare call will claim the jobs of the later
+			// layers. Cancel them and remove the ones that finished.
 			fs.inProgressImageUnpacks.CancelPreload(layerJob.imageDigest, layerJob.preloadID, err)
+		}
+		if err != nil {
 			layerJob.Cancel(err)
 		}
 		fs.inProgressImageUnpacks.Remove(layerJob)

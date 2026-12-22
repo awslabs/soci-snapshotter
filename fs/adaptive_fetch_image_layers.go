@@ -256,17 +256,15 @@ func (jobs *unpackJobs) HasActiveJob(imageDigest, layerDigest string) bool {
 	return false
 }
 
-// CancelPreload marks the unclaimed jobs that were added for the layers of the image
-// with preloadID as cancelled, and removes the ones whose goroutine has finished. Without
-// this, a job whose layer finished unpacking but was not claimed stays in memory after
-// another layer of its preload fails. Jobs whose goroutine is still running remove
-// themselves when it returns.
+// CancelPreload cancels the unclaimed jobs that were added for the layers of the image
+// with preloadID, and removes the ones whose goroutine has finished. premountLayers calls
+// it when adding the jobs fails partway, and rebase calls it when the pull is cancelled,
+// so that jobs that no Prepare call will claim do not stay in memory. Jobs whose goroutine
+// is still running remove themselves when it returns.
 //
-// The jobs of one preload share one context, so the callers have already cancelled the
-// downloads of every job of the preload, including claimed ones. CancelPreload does not
-// change the status of claimed jobs or remove them, which is left to the pull that claimed
-// them. Jobs of other preloads, such as those of a concurrent pull of the same image, are
-// not touched.
+// CancelPreload does not cancel claimed jobs or remove them, which is left to the pull that
+// claimed them. Jobs of other preloads, such as those of a concurrent pull of the same
+// image, are not touched.
 func (jobs *unpackJobs) CancelPreload(imageDigest string, preloadID uint64, cause error) {
 	jobs.mu.Lock()
 	defer jobs.mu.Unlock()
