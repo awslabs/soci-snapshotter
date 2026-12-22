@@ -29,7 +29,7 @@ This set of variables must be at the top of your TOML file due to not belonging 
 
 ## config/config.go
 ### Config
-- `metrics_address` (string) — If empty, no metrics will be polled. Default: "".
+- `metrics_address` (string) — If empty, no metrics will be polled. Default: "". Use `fd://N` for the zero-based index of a systemd-activated stream socket; `metrics_network` is ignored in that case. The gRPC `--address` can also use `fd://N`, and the endpoints must use different indices. The existing unindexed `fd://` gRPC address remains supported for a single activated socket (or falls back to the default socket when none is passed).
 - `metrics_network` (string) — Chooses protocol to send metrics over (e.g. tcp, unix, etc). Default: "tcp".
 - `no_prometheus` — Defined [above](#configfsgofsconfig), cannot be redeclared.
 - `debug_address` (string) — Address where [go pprof](https://pkg.go.dev/net/http/pprof) server will listen. If empty, no logs will be emitted. Default: "".
