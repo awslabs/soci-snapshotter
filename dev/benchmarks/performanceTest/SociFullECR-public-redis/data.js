@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797963779402,
+  "lastUpdate": 1797974766770,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21442,6 +21442,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-redis-pullTaskDuration",
             "value": 1.6478000000000002,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jamesmt@amazon.com",
+            "name": "James Thompson",
+            "username": "jamesmthompson"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "db8dc0f4cbc12741dada5f58f4cc8ef58e96807d",
+          "message": "parallel pull: fail a download when the registry stops sending bytes\n\nParallel pull downloads layers with a client from isolatedClient, which\nclones the retryable client without the configured dial and response\nheader timeouts. The clone also has no timeout for the whole request.\nOn main, when the registry stops sending bytes, before or after the\nresponse headers, the request blocks until the pull is cancelled, or,\nfor a chunk, until downloading another chunk fails.\n\nWith this change, isolatedClient keeps the configured dial and response\nheader timeouts, so an attempt whose response headers do not arrive in\ntime fails and the retrying client retries it. The timeout for the\nwhole request is not kept, because it would also limit how long the\ndownload of a large layer can take. Instead, isolatedClient adds a\ntransport that wraps the body of each response in a reader that\ncancels the attempt when no bytes arrive during a read for 30 seconds.\nThe read then fails with errIdleTimeout. This covers every response of\nparallel pull, including the replies that doInitialFetch drains and the\nauthorization request. The timeout applies to each read, so a download\nin which bytes keep arriving does not time out. A timer that fires as\nits read returns has no effect.\n\nPrepared with GenAI.\n\nSigned-off-by: James Thompson <jamesmt@amazon.com>",
+          "timestamp": "2026-12-22T16:05:17-05:00",
+          "tree_id": "ed4b610075e7e600d43527867f63f3dc3b26e2ff",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/db8dc0f4cbc12741dada5f58f4cc8ef58e96807d"
+        },
+        "date": 1797974763073,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-redis-lazyTaskDuration",
+            "value": 1.018,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-redis-localTaskDuration",
+            "value": 0.0146,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-redis-pullTaskDuration",
+            "value": 1.3568,
             "unit": "Seconds",
             "extra": "P90"
           }
