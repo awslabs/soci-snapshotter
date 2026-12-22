@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797974932871,
+  "lastUpdate": 1797981895862,
   "repoUrl": "https://github.com/awslabs/soci-snapshotter",
   "entries": {
     "Soci Benchmark": [
@@ -21486,6 +21486,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "SociFullECR-public-mongo-pullTaskDuration",
             "value": 1.4674,
+            "unit": "Seconds",
+            "extra": "P90"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jamesmt@amazon.com",
+            "name": "James Thompson",
+            "username": "jamesmthompson"
+          },
+          "committer": {
+            "email": "55555210+sondavidb@users.noreply.github.com",
+            "name": "David Son",
+            "username": "sondavidb"
+          },
+          "distinct": true,
+          "id": "41691060b2937ff77ff4b2c31807e73ac1b3b373",
+          "message": "fs: start new layer jobs after a failed parallel pull\n\nWith parallel pull, the first Prepare call for an image starts\ndownloading and unpacking every layer of the image in the background.\nsoci-snapshotter keeps an in-memory record for the image, with one job\nfor each layer. Each Prepare call claims its layer's job, waits for the\njob to finish, moves the unpacked files into place, and removes the\njob. When the last job is removed, soci-snapshotter deletes the record.\n\ncontainerd prepares the layers one at a time. On main, if downloading\nor unpacking a layer fails, containerd stops the pull and never calls\nPrepare for the layers after it. Those layers can be left unpacked but\nunclaimed. Their jobs stay until they expire after 2 hours, and so does\nthe record. On the next pull of the image, Prepare finds the record and\nstarts no downloads, and the pull fails with \"layer has no jobs\" until\nsoci-snapshotter is restarted or the jobs expire.\n\nThis change allows parallel pull to handle failure better in two ways.\n\nOn a retry, Prepare starts new jobs when its own layer has no job, or\nonly a cancelled one. On main, Prepare starts jobs only when the image\nhas no record.\n\nWhen downloading or unpacking a layer fails, soci-snapshotter cancels\nthe unclaimed jobs that the same Prepare call started, and removes the\nones that have finished. When a running job stops, its goroutine\nremoves the job.\n\nThe cleanup cancels only the jobs of the preload that the failed job\nbelongs to, and only the ones that no Prepare call has claimed. It does\nnot remove claimed jobs, so it does not cause the crash that 9569b301\nfixed. soci-snapshotter cannot tell which pull a Prepare call belongs\nto, so two overlapping pulls of the same image can claim each other's\njobs. If one of them fails, the other can fail once. On its next retry,\nPrepare starts new jobs.\n\nA preload skips the later layers that still have an active job. When\ncontainerd stops a pull after Prepare of an earlier layer and retries\nit, the retry adds no second job for those layers, which no Prepare\ncall would claim.\n\nThis change also makes rebase return a named error. On main, when the\ndestination directory is not empty, the error is assigned to a shadowed\nvariable, so the deferred cleanup does not run.\n\nTo let tests run the steps of a pull without a containerd client, this\nchange splits MountParallel into a part that resolves the layer from\nlabels and a mountParallel step that preloads the image's layers and\nrebases the layer onto the mountpoint. It splits preloadAllLayers so\nthat a test can call the step that adds a job for each layer, and\ntracks the job goroutines in a WaitGroup. It also returns the error\nfrom adding a layer job. On main, that error is assigned to a shadowed\nvariable, so a failure to add a job does not fail the pull.\n\nPrepared with GenAI.\n\nSigned-off-by: James Thompson <jamesmt@amazon.com>",
+          "timestamp": "2026-12-22T18:14:36-05:00",
+          "tree_id": "2cb2739ff0858ef97b5bd59b44bd9c33433a3d28",
+          "url": "https://github.com/awslabs/soci-snapshotter/commit/41691060b2937ff77ff4b2c31807e73ac1b3b373"
+        },
+        "date": 1797981882394,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "SociFullECR-public-mongo-lazyTaskDuration",
+            "value": 5.678400000000001,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-mongo-localTaskDuration",
+            "value": 0.3276,
+            "unit": "Seconds",
+            "extra": "P90"
+          },
+          {
+            "name": "SociFullECR-public-mongo-pullTaskDuration",
+            "value": 1.1412,
             "unit": "Seconds",
             "extra": "P90"
           }
