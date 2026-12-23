@@ -294,9 +294,9 @@ func (f *parallelArtifactFetcher) oneRequestFetchWrite(ctx context.Context, desc
 	if err != nil {
 		return fmt.Errorf("error fetching from remote: %w", err)
 	}
+	defer rc.Close()
 	blobStore, ok := f.remoteStore.(*orasBlobStore)
 	if !ok || desc.Size <= 0 {
-		defer rc.Close()
 		return writeToEntireFile(file, rc)
 	}
 	reference := f.constructRef(desc)
