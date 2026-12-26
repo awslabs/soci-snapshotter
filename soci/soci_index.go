@@ -17,6 +17,7 @@
 package soci
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,6 +38,7 @@ import (
 	"github.com/awslabs/soci-snapshotter/ztoc/compression"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
+	ctdcompression "github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
 	"github.com/containerd/platforms"
@@ -81,6 +83,9 @@ const (
 	defaultSpanSize            = int64(1 << 22) // 4MiB
 	defaultMinLayerSize        = 10 << 20       // 10MiB
 	defaultBuildToolIdentifier = "AWS SOCI CLI v0.2"
+	// compressionHeaderSize is how many of a layer's first bytes are used to detect
+	// its compression. It is the same as in containerd.
+	compressionHeaderSize = 10
 	// emptyJSONObjectDigest is the digest of the content "{}".
 	emptyJSONObjectDigest = "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
 	// whiteoutOpaqueDir is a special file that indicates that a directory is opaque and all files and subdirectories
@@ -702,14 +707,27 @@ func (b *IndexBuilder) buildSociLayer(ctx context.Context, desc ocispec.Descript
 		return nil, nil, err
 	}
 	defer ra.Close()
-	sr := io.NewSectionReader(ra, 0, desc.Size)
+	layerReader := bufio.NewReader(io.NewSectionReader(ra, 0, desc.Size))
+
+	// The media type may name a compression that the layer's bytes do not have, so
+	// detect the compression from the bytes, as containerd's DecompressStream does.
+	header, err := layerReader.Peek(compressionHeaderSize)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, nil, fmt.Errorf("could not read layer header: %w", err)
+	}
+	compressionAlgo = detectCompression(header)
+	if !b.ztocBuilder.CheckCompressionAlgorithm(compressionAlgo) {
+		fmt.Printf("ztoc skipped - layer %s (%s) has content in an unsupported format %q\n",
+			desc.Digest, desc.MediaType, compressionAlgo)
+		return nil, nil, errUnsupportedLayerFormat
+	}
 
 	tmpFile, err := os.CreateTemp("", "tmp.*")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer os.Remove(tmpFile.Name())
-	n, err := io.Copy(tmpFile, sr)
+	n, err := io.Copy(tmpFile, layerReader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -752,6 +770,20 @@ func (b *IndexBuilder) buildSociLayer(ctx context.Context, desc ocispec.Descript
 	fmt.Printf("layer %s -> ztoc %s\n", desc.Digest, ztocDesc.Digest)
 	b.addSociLayerAnnotations(&desc, &ztocDesc, toc)
 	return &ztocDesc, toc, nil
+}
+
+// detectCompression returns the compression algorithm of a layer given its first
+// compressionHeaderSize bytes. As in containerd, a layer that is neither gzip nor
+// zstd is uncompressed.
+func detectCompression(header []byte) string {
+	switch ctdcompression.DetectCompression(header) {
+	case ctdcompression.Gzip:
+		return compression.Gzip
+	case ctdcompression.Zstd:
+		return compression.Zstd
+	default:
+		return compression.Uncompressed
+	}
 }
 
 // buildPrefetchLayer builds and stores prefetch artifacts for layers that contain prefetch files
@@ -969,6 +1001,10 @@ func NewIndexFromReader(reader io.Reader) (*Index, error) {
 func skipBuildingZtoc(desc ocispec.Descriptor, cfg *builderConfig) (bool, string) {
 	if cfg == nil {
 		return false, ""
+	}
+	// an empty layer has no spans, so a ztoc for it can't be used to mount the layer
+	if desc.Size == 0 {
+		return true, "is empty"
 	}
 	// avoid the file access if the layer size is below threshold
 	if desc.Size < cfg.minLayerSize {

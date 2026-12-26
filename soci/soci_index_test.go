@@ -21,10 +21,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"testing"
 
+	"github.com/awslabs/soci-snapshotter/cache"
+	spanmanager "github.com/awslabs/soci-snapshotter/fs/span-manager"
+	"github.com/awslabs/soci-snapshotter/util/testutil"
 	"github.com/awslabs/soci-snapshotter/ztoc"
+	"github.com/awslabs/soci-snapshotter/ztoc/compression"
+	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/plugins/content/local"
 	"github.com/google/go-cmp/cmp"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -178,6 +185,14 @@ func TestSkipBuildingZtoc(t *testing.T) {
 			},
 			skip: false,
 		},
+		{
+			name: "skip, empty layer",
+			desc: ocispec.Descriptor{
+				MediaType: ocispec.MediaTypeImageLayerGzip,
+				Digest:    digest.FromString(""),
+			},
+			skip: true,
+		},
 	}
 
 	for _, tc := range testcases {
@@ -270,6 +285,205 @@ func TestBuildSociIndexNotLayer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildSociLayerCompression checks that the ztoc of a layer follows the
+// layer's bytes when its media type names another compression, and that the
+// layer's files can be read back through that ztoc.
+func TestBuildSociLayerCompression(t *testing.T) {
+	const (
+		ociTar     = ocispec.MediaTypeImageLayer
+		ociGzip    = ocispec.MediaTypeImageLayerGzip
+		ociZstd    = ocispec.MediaTypeImageLayerZstd
+		dockerTar  = images.MediaTypeDockerSchema2Layer
+		dockerGzip = images.MediaTypeDockerSchema2LayerGzip
+
+		fileName = "file"
+	)
+	// large enough for several spans
+	fileContents := testutil.NewTestRand(t).RandomByteData(200000)
+	ents := []testutil.TarEntry{testutil.File(fileName, string(fileContents))}
+	readAll := func(r io.Reader) []byte {
+		b, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatalf("cannot create layer: %v", err)
+		}
+		return b
+	}
+	tarLayer := readAll(testutil.BuildTar(ents))
+	gzipLayer := readAll(testutil.BuildTarGz(ents, 6))
+	zstdLayer := readAll(testutil.BuildTarZstd(ents, 3))
+
+	testcases := []struct {
+		name      string
+		mediaType string
+		layer     []byte
+		// algorithm is the compression recorded in the ztoc.
+		// It is empty if the layer's format is not supported.
+		algorithm string
+	}{
+		{"oci tar", ociTar, tarLayer, compression.Uncompressed},
+		{"oci gzip", ociGzip, gzipLayer, compression.Gzip},
+		{"oci zstd", ociZstd, zstdLayer, ""},
+		{"docker tar", dockerTar, tarLayer, compression.Uncompressed},
+		{"docker gzip", dockerGzip, gzipLayer, compression.Gzip},
+		{"oci gzip with tar bytes", ociGzip, tarLayer, compression.Uncompressed},
+		{"docker gzip with tar bytes", dockerGzip, tarLayer, compression.Uncompressed},
+		{"oci tar with gzip bytes", ociTar, gzipLayer, compression.Gzip},
+		{"docker tar with gzip bytes", dockerTar, gzipLayer, compression.Gzip},
+		{"oci gzip with zstd bytes", ociGzip, zstdLayer, ""},
+		{"oci tar with zstd bytes", ociTar, zstdLayer, ""},
+		{"docker tar with zstd bytes", dockerTar, zstdLayer, ""},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cs, desc := newLayerContentStore(t, tc.mediaType, tc.layer)
+			builder := newLayerIndexBuilder(t, cs)
+
+			ztocDesc, toc, err := builder.buildSociLayer(ctx, desc)
+			if tc.algorithm == "" {
+				if !errors.Is(err, errUnsupportedLayerFormat) {
+					t.Fatalf("expected error %v, got %v", errUnsupportedLayerFormat, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("cannot build ztoc: %v", err)
+			}
+			if toc.CompressionAlgorithm != tc.algorithm {
+				t.Fatalf("expected compression %q, got %q", tc.algorithm, toc.CompressionAlgorithm)
+			}
+			if mt := ztocDesc.Annotations[IndexAnnotationImageLayerMediaType]; mt != tc.mediaType {
+				t.Fatalf("expected layer media type annotation %q, got %q", tc.mediaType, mt)
+			}
+
+			layer := io.NewSectionReader(bytes.NewReader(tc.layer), 0, desc.Size)
+			m, err := spanmanager.New(toc, layer, cache.NewMemoryCache(), 0, desc.Digest)
+			if err != nil {
+				t.Fatalf("cannot create span manager: %v", err)
+			}
+			defer m.Close()
+			file := toc.FileMetadata[0]
+			r, err := m.GetContents(file.UncompressedOffset, file.UncompressedOffset+file.UncompressedSize)
+			if err != nil {
+				t.Fatalf("cannot read %s: %v", file.Name, err)
+			}
+			defer r.Close()
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatalf("cannot read %s: %v", file.Name, err)
+			}
+			if !bytes.Equal(got, fileContents) {
+				t.Fatalf("contents of %s read through the ztoc differ from the original", file.Name)
+			}
+		})
+	}
+}
+
+// TestBuildSociLayerShortLayer checks that a layer shorter than the header used
+// to detect its compression fails as a broken tar, not while reading the header.
+func TestBuildSociLayerShortLayer(t *testing.T) {
+	cs, desc := newLayerContentStore(t, ocispec.MediaTypeImageLayerGzip, []byte("short"))
+	builder := newLayerIndexBuilder(t, cs)
+	if _, _, err := builder.buildSociLayer(context.Background(), desc); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected error %v, got %v", io.ErrUnexpectedEOF, err)
+	}
+}
+
+// TestBuildSociLayerHeaderReadError checks that an error while reading the
+// layer's first bytes is returned, even if a later read would succeed.
+func TestBuildSociLayerHeaderReadError(t *testing.T) {
+	cs, desc := newLayerContentStore(t, ocispec.MediaTypeImageLayer, make([]byte, 1024))
+	errRead := errors.New("read error")
+	builder := newLayerIndexBuilder(t, &failFirstReadStore{Store: cs, err: errRead})
+	if _, _, err := builder.buildSociLayer(context.Background(), desc); !errors.Is(err, errRead) {
+		t.Fatalf("expected error %v, got %v", errRead, err)
+	}
+}
+
+// TestBuildSociLayerExistingZtoc checks that an existing ztoc is reused without
+// reading the layer, which may no longer be in the content store.
+func TestBuildSociLayerExistingZtoc(t *testing.T) {
+	ctx := context.Background()
+	cs, desc := newLayerContentStore(t, ocispec.MediaTypeImageLayerGzip, make([]byte, 1024))
+	builder := newLayerIndexBuilder(t, cs)
+	built, _, err := builder.buildSociLayer(ctx, desc)
+	if err != nil {
+		t.Fatalf("cannot build ztoc: %v", err)
+	}
+	if err := cs.Delete(ctx, desc.Digest); err != nil {
+		t.Fatalf("cannot delete layer: %v", err)
+	}
+	existing, _, err := builder.buildSociLayer(ctx, desc)
+	if err != nil {
+		t.Fatalf("cannot reuse ztoc: %v", err)
+	}
+	if existing.Digest != built.Digest {
+		t.Fatalf("expected ztoc %s, got %s", built.Digest, existing.Digest)
+	}
+}
+
+// failFirstReadStore is a content store whose readers fail their first read.
+type failFirstReadStore struct {
+	content.Store
+	err error
+}
+
+func (s *failFirstReadStore) ReaderAt(ctx context.Context, desc ocispec.Descriptor) (content.ReaderAt, error) {
+	ra, err := s.Store.ReaderAt(ctx, desc)
+	if err != nil {
+		return nil, err
+	}
+	return &failFirstReaderAt{ReaderAt: ra, err: s.err}, nil
+}
+
+type failFirstReaderAt struct {
+	content.ReaderAt
+	err error
+}
+
+func (r *failFirstReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.err; err != nil {
+		r.err = nil
+		return 0, err
+	}
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+// newLayerIndexBuilder returns an index builder that reads layers from cs and
+// builds a ztoc for layers of any size.
+func newLayerIndexBuilder(t *testing.T, cs content.Store) *IndexBuilder {
+	t.Helper()
+	artifactsDb, err := newTestableDb()
+	if err != nil {
+		t.Fatalf("can't create a test db: %v", err)
+	}
+	builder, err := NewIndexBuilder(cs, NewOrasMemoryStore(), WithArtifactsDb(artifactsDb), WithSpanSize(65536), WithMinLayerSize(0))
+	if err != nil {
+		t.Fatalf("cannot create index builder: %v", err)
+	}
+	return builder
+}
+
+// newLayerContentStore returns a content store that holds layer, and the
+// descriptor of the layer with the given media type.
+func newLayerContentStore(t *testing.T, mediaType string, layer []byte) (content.Store, ocispec.Descriptor) {
+	t.Helper()
+	cs, err := local.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("cannot create content store: %v", err)
+	}
+	desc := ocispec.Descriptor{
+		MediaType: mediaType,
+		Digest:    digest.FromBytes(layer),
+		Size:      int64(len(layer)),
+	}
+	if err := content.WriteBlob(context.Background(), cs, "layer", bytes.NewReader(layer), desc); err != nil {
+		t.Fatalf("cannot write layer: %v", err)
+	}
+	return cs, desc
 }
 
 func TestBuildSociIndexWithLimits(t *testing.T) {
