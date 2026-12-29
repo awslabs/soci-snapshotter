@@ -43,6 +43,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"regexp"
 
 	"sync"
@@ -50,10 +51,15 @@ import (
 
 	"github.com/containerd/containerd/v2/core/remotes/docker"
 	"github.com/containerd/containerd/v2/pkg/reference"
+	"github.com/containerd/log"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 var contentRangeRegexp = regexp.MustCompile(`bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)`)
+
+// maxFetchAttempts is the number of times a region is requested when reading
+// the response body fails.
+const maxFetchAttempts = 3
 
 type Blob interface {
 	Check() error
@@ -204,12 +210,18 @@ func (b *blob) ReadAt(p []byte, offset int64, opts ...Option) (int, error) {
 		o(&readAtOpts)
 	}
 
-	// Take it from remote registry.
-	w := newBytesWriter(p, 0)
-
-	// Read required data
-	if err := b.fetchRange(reg, w, &readAtOpts); err != nil {
-		return 0, err
+	// Take it from remote registry. The HTTP client only retries until it has the
+	// response headers, so a broken body is handled here. Each attempt starts with
+	// a new writer, because a failed one may have written a part of the region.
+	for attempt := 1; ; attempt++ {
+		err := b.fetchRange(reg, newBytesWriter(p, 0), &readAtOpts)
+		if err == nil {
+			break
+		}
+		if attempt == maxFetchAttempts || !isBrokenBody(err) {
+			return 0, err
+		}
+		log.L.WithError(err).WithField("attempt", attempt).Warnf("retrying request for region %v", reg)
 	}
 
 	// Adjust the buffer size according to the blob size
@@ -221,6 +233,19 @@ func (b *blob) ReadAt(p []byte, offset int64, opts ...Option) (int, error) {
 	}
 
 	return len(p), nil
+}
+
+// isBrokenBody reports whether err comes from a response body that broke while it
+// was read, so that a new request may succeed. Timeouts are left out, so that a
+// read does not wait for one several times.
+func isBrokenBody(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	return errors.Is(err, ErrFailedToReadBody) &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, ErrCannotParseContentRange)
 }
 
 // fetchRegion fetches content from remote blob. It must be called from within fetchRange
@@ -254,11 +279,11 @@ func (b *blob) fetchRegion(reg region, w io.Writer, fetched bool, opts *options)
 		if errors.Is(err, io.EOF) {
 			break
 		} else if err != nil {
-			return fmt.Errorf("failed to read multipart resp: %w", err)
+			return fmt.Errorf("%w: failed to read multipart resp: %w", ErrFailedToReadBody, err)
 		}
 
 		if _, err := io.CopyN(w, p, reg.size()); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", ErrFailedToReadBody, err)
 		}
 
 		b.fetchedRegionSetMu.Lock()
@@ -268,7 +293,7 @@ func (b *blob) fetchRegion(reg region, w io.Writer, fetched bool, opts *options)
 	}
 
 	if !fetched {
-		return fmt.Errorf("failed to fetch region %v", reg)
+		return fmt.Errorf("%w: failed to fetch region %v", ErrFailedToReadBody, reg)
 	}
 
 	return nil

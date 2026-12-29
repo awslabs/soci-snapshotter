@@ -220,7 +220,7 @@ Look for  `failed to read the file` or `unexpected copied data size for on-deman
 
 **Network Failures**
 
-The snapshotter contains custom retry logic when fetching spans(data) from the remote registry. By default it will try to fetch from remote a maximum of 9 times before returning an error.
+The snapshotter contains custom retry logic when fetching spans(data) from the remote registry. By default it will try to fetch from remote a maximum of 9 times before returning an error. If the connection breaks while the response body is being read, the range is requested up to 2 more times.
 
 * You can look for `retrying request` within the logs to determine the error and response returned from the remote registry.
 * You can also check `operation_duration_remote_registry_get` metric to see how long it takes to complete `GET` from remote registry.

@@ -411,7 +411,7 @@ func (m *SpanManager) fetchAndCacheSpan(spanID compression.SpanID, uncompress bo
 
 // fetchSpanWithRetries fetches the requested data and verifies that the span digest matches the one in the ztoc.
 // It will retry the fetch and verification m.maxSpanVerificationFailureRetries times.
-// It does not retry when there is an error fetching the data, because retries already happen lower in the stack in httpFetcher.
+// It does not retry when there is an error fetching the data, because retries already happen lower in the stack in the remote package.
 // If there is an error fetching data from remote, it is not an transient error.
 func (m *SpanManager) fetchSpanWithRetries(spanID compression.SpanID) ([]byte, error) {
 	s := m.spans[spanID]
