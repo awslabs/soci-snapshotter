@@ -40,12 +40,14 @@ package remote
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
 	"sort"
 	"strconv"
@@ -202,6 +204,119 @@ func checkBrokenHeader(t *testing.T, allowMultiRange bool) {
 	if _, err := r.ReadAt(respData[0:len(sampleData1)/2], 0); err == nil || errors.Is(err, io.EOF) {
 		t.Errorf("must be fail for broken multipart header but err=%v (allowMultiRange=%v)", err, allowMultiRange)
 		return
+	}
+}
+
+// TestReadAtRetriesBrokenBody reads from a server that closes the connection
+// after a part of the response body.
+func TestReadAtRetriesBrokenBody(t *testing.T) {
+	const offset, size = 2, 6
+	single := "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-7/10\r\nContent-Length: 6\r\n\r\n"
+	multi := "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary=b\r\n"
+
+	tests := []struct {
+		name         string
+		broken       string // reply sent before the connection is closed
+		brokenCount  int
+		wantRequests int
+		wantErr      bool
+	}{
+		{"no bytes", single, 1, 2, false},
+		{"some bytes", single + "XXX", 1, 2, false},
+		{"last attempt succeeds", single + "XXX", maxFetchAttempts - 1, maxFetchAttempts, false},
+		{"always broken", single + "XXX", maxFetchAttempts, maxFetchAttempts, true},
+		{"multipart before the first part", multi + "\r\n", 1, 2, false},
+		{"multipart with length before the first part", multi + "Content-Length: 100\r\n\r\n", 1, 2, false},
+		{"multipart in the part", multi + "\r\n--b\r\nContent-Range: bytes 2-7/10\r\n\r\nXXX", 1, 2, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) > int64(tc.brokenCount) {
+					http.ServeContent(w, r, "", time.Time{}, strings.NewReader(sampleData1))
+					return
+				}
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("failed to hijack the connection: %v", err)
+					return
+				}
+				defer conn.Close()
+				io.WriteString(conn, tc.broken)
+			}))
+			defer srv.Close()
+
+			b := makeBlob(&httpFetcher{realURL: srv.URL, roundTripper: srv.Client().Transport},
+				reference.Spec{}, int64(len(sampleData1)), time.Time{}, 0, &Resolver{})
+			p := make([]byte, size)
+			_, err := b.ReadAt(p, offset)
+			if tc.wantErr {
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("unexpected error: got %v, want %v", err, io.ErrUnexpectedEOF)
+				}
+			} else if err != nil {
+				t.Errorf("failed to read: %v", err)
+			} else if want := sampleData1[offset : offset+size]; string(p) != want {
+				t.Errorf("unexpected data: got %q, want %q", p, want)
+			}
+			if got := requests.Load(); got != int64(tc.wantRequests) {
+				t.Errorf("unexpected number of requests: got %d, want %d", got, tc.wantRequests)
+			}
+		})
+	}
+}
+
+type errBody struct {
+	err    error
+	closed bool
+}
+
+func (b *errBody) Read([]byte) (int, error) { return 0, b.err }
+func (b *errBody) Close() error             { b.closed = true; return nil }
+
+// TestReadAtRetryCondition checks which errors lead to another request, and that
+// the previous body is closed before it.
+func TestReadAtRetryCondition(t *testing.T) {
+	part := "--b\r\nContent-Range: invalid\r\n\r\n"
+	header := http.Header{"Content-Range": {"bytes 0-9/10"}}
+	tests := []struct {
+		name         string
+		status       int
+		header       http.Header
+		body         io.Reader // read from errBody if nil
+		err          error
+		wantRequests int
+	}{
+		{"broken connection", http.StatusPartialContent, header, nil, io.ErrUnexpectedEOF, maxFetchAttempts},
+		{"timeout", http.StatusPartialContent, header, nil, context.DeadlineExceeded, 1},
+		{"canceled", http.StatusPartialContent, header, nil, context.Canceled, 1},
+		{"unexpected status", http.StatusInternalServerError, nil, nil, ErrUnexpectedStatusCode, 1},
+		{"invalid part", http.StatusPartialContent, http.Header{"Content-Type": {"multipart/byteranges; boundary=b"}},
+			strings.NewReader(part), ErrCannotParseContentRange, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodies []*errBody
+			b := makeTestBlob(t, int64(len(sampleData1)), func(*http.Request) *http.Response {
+				if n := len(bodies); n > 0 && !bodies[n-1].closed {
+					t.Error("previous body is still open")
+				}
+				body := &errBody{err: tc.err}
+				bodies = append(bodies, body)
+				res := &http.Response{StatusCode: tc.status, Header: tc.header, Body: body}
+				if tc.body != nil {
+					res.Body = io.NopCloser(tc.body)
+				}
+				return res
+			})
+			if _, err := b.ReadAt(make([]byte, len(sampleData1)), 0); !errors.Is(err, tc.err) {
+				t.Errorf("unexpected error: got %v, want %v", err, tc.err)
+			}
+			if len(bodies) != tc.wantRequests {
+				t.Errorf("unexpected number of requests: got %d, want %d", len(bodies), tc.wantRequests)
+			}
+		})
 	}
 }
 

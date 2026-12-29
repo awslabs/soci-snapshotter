@@ -30,4 +30,5 @@ var (
 	ErrCannotParseContentType    = errors.New("failed to parse Content-Type header")
 	ErrFailedToRefreshURL        = errors.New("failed to refresh URL")
 	ErrRequestFailed             = errors.New("request to registry failed")
+	ErrFailedToReadBody          = errors.New("failed to read response body")
 )
